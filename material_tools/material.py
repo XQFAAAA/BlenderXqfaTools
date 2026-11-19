@@ -3,6 +3,18 @@ import bpy
 from bpy.props import IntProperty, StringProperty, FloatVectorProperty
 import numpy as np
 
+
+def _get_active_node(context):
+    """安全获取节点编辑器中的活动节点；非节点编辑器上下文返回 None"""
+    node = getattr(context, "active_node", None)
+    if node is not None:
+        return node
+    space_data = getattr(context, "space_data", None)
+    if getattr(space_data, "type", "") != 'NODE_EDITOR':
+        return None
+    nodes = getattr(getattr(space_data, "edit_tree", None), "nodes", None)
+    return nodes.active if nodes is not None else None
+
 class XQFA_OT_detect_normal_format(bpy.types.Operator):
     """基于 Sobel 算子和全图向量化运算的法线格式诊断"""
     bl_idname = "xqfa.detect_normal_format"
@@ -10,7 +22,7 @@ class XQFA_OT_detect_normal_format(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        node = context.active_node
+        node = _get_active_node(context)
         if not node or node.type != 'TEX_IMAGE' or not node.image:
             self.report({'ERROR'}, "请选择一个法线贴图节点")
             return {'CANCELLED'}
@@ -425,7 +437,7 @@ class XQFA_OT_duplicate_packed_image(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        node = context.active_node
+        node = _get_active_node(context)
         return (node is not None and
                 node.type == 'TEX_IMAGE' and
                 node.image is not None and
@@ -434,7 +446,7 @@ class XQFA_OT_duplicate_packed_image(bpy.types.Operator):
 
     def execute(self, context):
         # 1. 检查活动图像节点
-        node = context.active_node
+        node = _get_active_node(context)
         if not node or node.type != 'TEX_IMAGE' or not node.image:
             self.report({'ERROR'}, "请先选择一个图像纹理节点")
             return {'CANCELLED'}
@@ -589,7 +601,7 @@ class XQFA_OT_extract_id_masks(bpy.types.Operator):
         layout.prop(self, "quantize_levels")
 
     def execute(self, context):
-        node = context.active_node
+        node = _get_active_node(context)
         if not node or node.type != 'TEX_IMAGE' or not node.image:
             self.report({'ERROR'}, "请先选择一个图像节点")
             return {'CANCELLED'}
@@ -803,7 +815,7 @@ class XQFA_OT_set_image_rgba(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        node = context.active_node
+        node = _get_active_node(context)
         return (node is not None and
                 node.type == 'TEX_IMAGE' and
                 node.image is not None)
@@ -823,7 +835,7 @@ class XQFA_OT_set_image_rgba(bpy.types.Operator):
             sub.prop(self, "values", index=i, text="")
 
     def execute(self, context):
-        node = context.active_node
+        node = _get_active_node(context)
         if not node or node.type != 'TEX_IMAGE' or not node.image:
             self.report({'ERROR'}, "请先选择一个图像纹理节点")
             return {'CANCELLED'}
@@ -870,13 +882,13 @@ class XQFA_OT_external_edit_image(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        node = context.active_node
+        node = _get_active_node(context)
         return (node is not None and
                 node.type == 'TEX_IMAGE' and
                 node.image is not None)
 
     def execute(self, context):
-        node = context.active_node
+        node = _get_active_node(context)
         img = node.image
 
         # 查找图像编辑器区域以提供正确的上下文
@@ -926,7 +938,7 @@ class XQFA_OT_toggle_view_transform(bpy.types.Operator):
 
 def draw_external_edit_menu(self, context):
     """在节点编辑器右键菜单中添加外部编辑选项"""
-    node = context.active_node
+    node = _get_active_node(context)
     if node and node.type == 'TEX_IMAGE' and node.image:
         layout = self.layout
         layout.separator()

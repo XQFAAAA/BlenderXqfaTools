@@ -4,6 +4,28 @@ import bmesh
 from bpy.props import IntProperty, FloatProperty, PointerProperty
 
 
+# --- 坐标/原点工具辅助 ---
+
+def _has_edit_selection(bm):
+    """编辑网格中是否存在选中元素"""
+    return (any(v.select for v in bm.verts)
+            or any(e.select for e in bm.edges)
+            or any(f.select for f in bm.faces))
+
+
+def _view3d_override(context):
+    """返回 3D 视图的 area/region/space_data，用于在侧边栏中调用 3D 视图算子"""
+    area = getattr(context, 'area', None)
+    space = getattr(context, 'space_data', None)
+    if area is None or area.type != 'VIEW_3D':
+        return None
+    if space is None or space.type != 'VIEW_3D':
+        return None
+    for region in area.regions:
+        if region.type == 'WINDOW':
+            return {'area': area, 'region': region, 'space_data': space}
+    return None
+
 
 # --- 界面面板 ---
 
@@ -32,6 +54,9 @@ class XQFA_PT_Demo(bpy.types.Panel):
         col.operator(XQFA_OT_UndoTriSubdivide.bl_idname, icon='MESH_DATA')
         col.separator()
         col.operator(XQFA_OT_ConvertCustomNormals.bl_idname, icon='NORMALS_FACE')
+        col.separator()
+        col.operator(XQFA_OT_AlignOriginToSelection.bl_idname, icon='ORIENTATION_GLOBAL')
+        col.operator(XQFA_OT_OriginToSelectionCenter.bl_idname, icon='PIVOT_CURSOR')
         col.separator()
         # 按编号选择顶点
         obj = context.active_object
@@ -585,6 +610,111 @@ class XQFA_OT_ConvertCustomNormals(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class XQFA_OT_AlignOriginToSelection(bpy.types.Operator):
+    """根据编辑模式选中项创建坐标系，对齐选中物体的原点"""
+    bl_idname = "xqfa.align_origin_to_selection"
+    bl_label = "对齐选中项坐标系"
+    bl_description = ("在编辑模式中根据选中项创建临时坐标系，"
+                      "然后在物体模式下开启仅影响原点并对齐到该坐标系，"
+                      "完成后回到编辑模式并删除临时坐标系")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == 'MESH' and obj.mode == 'EDIT'
+
+    def execute(self, context):
+        obj = context.active_object
+        bm = bmesh.from_edit_mesh(obj.data)
+        if not _has_edit_selection(bm):
+            self.report({'WARNING'}, "请先在编辑模式中选中作为坐标系基准的元素")
+            return {'CANCELLED'}
+
+        view3d = _view3d_override(context)
+        if view3d is None:
+            self.report({'WARNING'}, "请在 3D 视图侧边栏中使用")
+            return {'CANCELLED'}
+
+        # 1. 基于选中项创建坐标系，创建后立即启用
+        with context.temp_override(**view3d):
+            result = bpy.ops.transform.create_orientation(
+                name="XQFA_临时坐标系", use=True, overwrite=True)
+        if 'FINISHED' not in result:
+            self.report({'WARNING'}, "无法根据当前选中项创建坐标系")
+            return {'CANCELLED'}
+
+        settings = context.scene.tool_settings
+        prev_origin_only = settings.use_transform_data_origin
+        align_ok = False
+        try:
+            # 2. 到物体模式
+            bpy.ops.object.mode_set(mode='OBJECT')
+            # 3. 开启仅影响原点，对齐到变换坐标系
+            settings.use_transform_data_origin = True
+            with context.temp_override(**view3d):
+                align_ok = 'FINISHED' in bpy.ops.transform.transform(mode='ALIGN')
+        finally:
+            # 4. 还原仅影响原点
+            settings.use_transform_data_origin = prev_origin_only
+            # 5. 回到编辑模式并删除临时坐标系
+            if obj.mode != 'EDIT':
+                bpy.ops.object.mode_set(mode='EDIT')
+            with context.temp_override(**view3d):
+                bpy.ops.transform.delete_orientation()
+
+        if not align_ok:
+            self.report({'WARNING'}, "对齐原点失败")
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, "已将选中物体原点对齐到选中项坐标系")
+        return {'FINISHED'}
+
+
+class XQFA_OT_OriginToSelectionCenter(bpy.types.Operator):
+    """把 3D 游标吸附到编辑模式选中项，再将物体原点设置到游标"""
+    bl_idname = "xqfa.origin_to_selection_center"
+    bl_label = "原点移到选中项中心"
+    bl_description = ("先把 3D 游标吸附到编辑模式选中项的中心，"
+                      "然后切换到物体模式，把选中物体的原点设置到游标位置，"
+                      "最后回到编辑模式")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == 'MESH' and obj.mode == 'EDIT'
+
+    def execute(self, context):
+        obj = context.active_object
+        bm = bmesh.from_edit_mesh(obj.data)
+        if not _has_edit_selection(bm):
+            self.report({'WARNING'}, "请先在编辑模式中选中元素")
+            return {'CANCELLED'}
+
+        view3d = _view3d_override(context)
+        if view3d is None:
+            self.report({'WARNING'}, "请在 3D 视图侧边栏中使用")
+            return {'CANCELLED'}
+
+        # 1. 游标 -> 选中项
+        with context.temp_override(**view3d):
+            result = bpy.ops.view3d.snap_cursor_to_selected()
+        if 'FINISHED' not in result:
+            self.report({'WARNING'}, "无法把游标吸附到选中项")
+            return {'CANCELLED'}
+
+        # 2. 到物体模式，原点 -> 游标
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.origin_set(type='ORIGIN_CURSOR')
+
+        # 3. 回到编辑模式
+        bpy.ops.object.mode_set(mode='EDIT')
+
+        self.report({'INFO'}, "已将选中物体原点设置到选中项中心")
+        return {'FINISHED'}
+
+
 classes = (
     XQFA_PT_Demo,
     XQFA_OT_MiniPlane,
@@ -596,6 +726,8 @@ classes = (
     XQFA_OT_SelectVertexByIndex,
     XQFA_OT_UndoTriSubdivide,
     XQFA_OT_ConvertCustomNormals,
+    XQFA_OT_AlignOriginToSelection,
+    XQFA_OT_OriginToSelectionCenter,
 )
 
 def register():

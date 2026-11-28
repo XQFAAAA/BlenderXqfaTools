@@ -38,6 +38,7 @@ class O_AddUVMaps(bpy.types.Operator):
     bl_idname = "xqfa.add_uv_map"
     bl_label = "添加UV"
     bl_description = "在顶部添加TEXCOORD.xy格式的UV贴图"
+    bl_options = {'REGISTER', 'UNDO'}
 
     @staticmethod
     def _prepend_uv_layers(uv_layers, count):
@@ -186,6 +187,7 @@ class O_RemoveUVMaps(bpy.types.Operator):
     bl_idname = "xqfa.uv_map_remove"
     bl_label = "删除"
     bl_description = "删除指定索引的UV贴图"
+    bl_options = {'REGISTER', 'UNDO'}
     
     def execute(self, context):
         scene = context.scene
@@ -628,7 +630,7 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
         return context.selected_objects is not None and len(context.selected_objects) > 0
 
     @staticmethod
-    def get_uv_island_bbox(uv_layer, loop_indices):
+    def get_uv_island_bbox(uv_get, loop_indices):
         """计算一个UV孤岛的边界框，返回(min_u, min_v, max_u, max_v)"""
         min_u = float('inf')
         min_v = float('inf')
@@ -636,7 +638,7 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
         max_v = float('-inf')
 
         for loop_idx in loop_indices:
-            uv = uv_layer.data[loop_idx].uv
+            uv = uv_get(loop_idx)
             if uv.x < min_u:
                 min_u = uv.x
             if uv.y < min_v:
@@ -649,7 +651,7 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
         return min_u, min_v, max_u, max_v
 
     @staticmethod
-    def scale_island_to_01(uv_layer, loop_indices, min_u, min_v, max_u, max_v):
+    def scale_island_to_01(uv_get, loop_indices, min_u, min_v, max_u, max_v):
         """将一个UV孤岛缩放并平移至0-1范围"""
         range_u = max_u - min_u
         range_v = max_v - min_v
@@ -661,7 +663,7 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
             range_v = 1.0
 
         for loop_idx in loop_indices:
-            uv = uv_layer.data[loop_idx].uv
+            uv = uv_get(loop_idx)
             uv.x = (uv.x - min_u) / range_u
             uv.y = (uv.y - min_v) / range_v
 
@@ -676,15 +678,53 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
 
         for obj in selected_objects:
             mesh = obj.data
-            uv_layer = mesh.uv_layers.active
+            # 编辑模式下 mesh 的UV层数据为空（数据在BMesh中），需要使用bmesh访问
+            use_edit = (obj.mode == 'EDIT')
 
-            if uv_layer is None:
-                self.report({'WARNING'}, f"物体 {obj.name} 没有活动UV层，已跳过")
-                continue
+            if use_edit:
+                bm = bmesh.from_edit_mesh(mesh)
+                uv_bm_layer = bm.loops.layers.uv.active
+                if uv_bm_layer is None:
+                    self.report({'WARNING'}, f"物体 {obj.name} 没有活动UV层，已跳过")
+                    continue
+                # Blender 5.x 的 bm.loops 不可迭代，通过 face.loops 枚举所有loop
+                bm.faces.ensure_lookup_table()
+                bm.verts.ensure_lookup_table()
+                all_loops = []
+                face_loop_groups = []
+                for face in bm.faces:
+                    ids = []
+                    for loop in face.loops:
+                        ids.append(len(all_loops))
+                        all_loops.append(loop)
+                    face_loop_groups.append(ids)
+                # 同一顶点的所有loop（用顶点索引作键）
+                vert_loops = {}
+                for i, loop in enumerate(all_loops):
+                    vert_loops.setdefault(loop.vert.index, []).append(i)
+                num_loops = len(all_loops)
+
+                def uv_get(idx):
+                    return all_loops[idx][uv_bm_layer].uv
+            else:
+                uv_layer = mesh.uv_layers.active
+                if uv_layer is None:
+                    self.report({'WARNING'}, f"物体 {obj.name} 没有活动UV层，已跳过")
+                    continue
+
+                def uv_get(idx):
+                    return uv_layer.data[idx].uv
+
+                face_loop_groups = []
+                for poly in mesh.polygons:
+                    face_loop_groups.append(list(range(poly.loop_start, poly.loop_start + poly.loop_total)))
+                vert_loops = {}
+                for loop in mesh.loops:
+                    vert_loops.setdefault(loop.vertex_index, []).append(loop.index)
+                num_loops = len(mesh.loops)
 
             # 收集UV孤岛：通过面的连接性分组
             # 使用并查集(Union-Find)来识别UV孤岛
-            num_loops = len(mesh.loops)
             parent = list(range(num_loops))
 
             def find(x):
@@ -699,28 +739,20 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
                     parent[ra] = rb
 
             # 同一个面的loop属于同一孤岛
-            for poly in mesh.polygons:
-                loops = list(range(poly.loop_start, poly.loop_start + poly.loop_total))
+            for loops in face_loop_groups:
                 for i in range(len(loops) - 1):
                     union(loops[i], loops[i + 1])
 
             # 共享相同UV坐标（同一顶点+相同UV位置）的loop也属于同一孤岛
             # 按顶点索引分组
-            vert_loops = {}
-            for loop in mesh.loops:
-                vi = loop.vertex_index
-                if vi not in vert_loops:
-                    vert_loops[vi] = []
-                vert_loops[vi].append(loop.index)
-
             for vi, loop_ids in vert_loops.items():
                 # 按UV位置分组（容差比较）
                 groups = []
                 for lid in loop_ids:
-                    uv = uv_layer.data[lid].uv
+                    uv = uv_get(lid)
                     placed = False
                     for group in groups:
-                        ref_uv = uv_layer.data[group[0]].uv
+                        ref_uv = uv_get(group[0])
                         if abs(uv.x - ref_uv.x) < 1e-6 and abs(uv.y - ref_uv.y) < 1e-6:
                             group.append(lid)
                             placed = True
@@ -743,14 +775,17 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
             # 对每个孤岛计算边界框并缩放至0-1
             obj_island_count = 0
             for root, loop_indices in islands.items():
-                min_u, min_v, max_u, max_v = self.get_uv_island_bbox(uv_layer, loop_indices)
+                min_u, min_v, max_u, max_v = self.get_uv_island_bbox(uv_get, loop_indices)
                 # 跳过退化的孤岛
                 if (max_u - min_u) < 1e-8 and (max_v - min_v) < 1e-8:
                     continue
-                self.scale_island_to_01(uv_layer, loop_indices, min_u, min_v, max_u, max_v)
+                self.scale_island_to_01(uv_get, loop_indices, min_u, min_v, max_u, max_v)
                 obj_island_count += 1
 
             total_islands += obj_island_count
+
+            if use_edit:
+                bmesh.update_edit_mesh(mesh)
 
         if total_islands > 0:
             self.report({'INFO'}, f"已将 {total_islands} 个UV孤岛缩放至0-1范围")

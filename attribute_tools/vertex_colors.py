@@ -269,6 +269,7 @@ class O_AddColor(bpy.types.Operator):
     bl_idname = "xqfa.color_attr_add_color"
     bl_label = "添加颜色"
     bl_description = "向调色板添加新颜色"
+    bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         scene = context.scene
@@ -282,6 +283,7 @@ class O_RemoveColor(bpy.types.Operator):
     bl_idname = "xqfa.color_attr_remove_color"
     bl_label = "删除颜色"
     bl_description = "从调色板中删除颜色"
+    bl_options = {'REGISTER', 'UNDO'}
 
     color_index: IntProperty()
 
@@ -296,6 +298,7 @@ class O_ApplyColor(bpy.types.Operator):
     bl_idname = "xqfa.color_attr_apply_color"
     bl_label = "应用颜色"
     bl_description = "将颜色应用到所有选中物体的活动顶点色层"
+    bl_options = {'REGISTER', 'UNDO'}
 
     color_index: IntProperty()
 

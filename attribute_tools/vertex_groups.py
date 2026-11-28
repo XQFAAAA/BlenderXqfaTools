@@ -168,6 +168,7 @@ class O_VertexGroupMappingRemove(bpy.types.Operator):
     bl_idname = "xqfa.vertex_group_mapping_remove"
     bl_label = "关闭映射"
     bl_description = "从列表中移除此映射记录"
+    bl_options = {'REGISTER', 'UNDO'}
 
     index: bpy.props.IntProperty()
 
@@ -186,6 +187,7 @@ class O_VertexGroupMappingApply(bpy.types.Operator):
     bl_idname = "xqfa.vertex_group_mapping_apply"
     bl_label = "应用映射"
     bl_description = "按映射关系重命名选中物体的顶点组"
+    bl_options = {'REGISTER', 'UNDO'}
 
     index: bpy.props.IntProperty()
     direction: bpy.props.EnumProperty(
@@ -234,6 +236,7 @@ class O_VertexGroupMappingReorder(bpy.types.Operator):
     bl_idname = "xqfa.vertex_group_mapping_reorder"
     bl_label = "按映射顺序重排顶点组"
     bl_description = "按映射记录中左侧（或右侧）名称的顺序，重排活动物体顶点组（保留权重，缺失项放到末尾）"
+    bl_options = {'REGISTER', 'UNDO'}
 
     index: bpy.props.IntProperty()
     direction: bpy.props.EnumProperty(
@@ -340,6 +343,7 @@ class O_VertexGroupsDelAllSelected(bpy.types.Operator):
     bl_idname = "xqfa.vertex_groups_del_all_more"
     bl_label = "批量删除所有顶点组"
     bl_description = "删除选择物体的所有顶点组"
+    bl_options = {'REGISTER', 'UNDO'}
 
     def invoke(self, context, event):
         wm = context.window_manager
@@ -408,6 +412,7 @@ class O_VertexGroupsDelNoneSelected(bpy.types.Operator):
     bl_idname = "xqfa.vertex_groups_del_none_more"
     bl_label = "批量删除空顶点组"
     bl_description = "删除选择物体中没有顶点的顶点组"
+    bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         total_removed = 0
@@ -449,6 +454,7 @@ class O_VertexGroupsMatchRename(bpy.types.Operator):
     """选择物体的顶点组名称-->活动物体的顶点组名称，按顶点平均位置匹配"""
     bl_idname = "xqfa.vertex_groups_match_rename"
     bl_label = "顶点组名称匹配重命名"
+    bl_options = {'REGISTER', 'UNDO'}
 
     similarity_threshold: bpy.props.FloatProperty(
         name="相似度",
@@ -767,6 +773,7 @@ class O_VertexGroupsSortMatch(bpy.types.Operator):
     """活动物体的顶点组顺序-->选择物体的顶点组顺序"""
     bl_idname = "xqfa.vertex_groups_sort_match"
     bl_label = "顶点组顺序复制到选定项"
+    bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         start_time = time.time()  # 记录开始时间
@@ -946,7 +953,7 @@ def register():
     bpy.types.Scene.xqfa_vertex_group_mappings = bpy.props.CollectionProperty(type=XqfaVertexGroupMappingItem)
 
 def unregister():
-    for cls in classes:
+    for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     if hasattr(bpy.types.Scene, 'xqfa_vertex_group_mappings'):
         del bpy.types.Scene.xqfa_vertex_group_mappings

@@ -15,6 +15,55 @@ def _get_active_node(context):
     nodes = getattr(getattr(space_data, "edit_tree", None), "nodes", None)
     return nodes.active if nodes is not None else None
 
+def _deferred_add_tex_node(img_name):
+    """延迟在节点编辑器中创建图像纹理节点并跟随鼠标
+    （等 Operator 对话框关闭后 cursor_location 才会更新）。
+
+    返回内层函数给 bpy.app.timers.register；内层返回 None 即自动取消计时器。
+    """
+    def _deferred():
+        for area in bpy.context.screen.areas:
+            if area.type != 'NODE_EDITOR':
+                continue
+            node_space = None
+            node_region = None
+            for space in area.spaces:
+                if space.type == 'NODE_EDITOR':
+                    node_space = space
+            for region in area.regions:
+                if region.type == 'WINDOW':
+                    node_region = region
+            if not node_space or not node_region:
+                continue
+
+            # 优先添加到当前正在编辑的节点树（支持节点组内）
+            edit_tree = getattr(node_space, 'edit_tree', None) or getattr(node_space, 'node_tree', None)
+            if edit_tree is None:
+                cur_mat = bpy.context.active_object.active_material
+                if not cur_mat or not cur_mat.use_nodes:
+                    return None
+                edit_tree = cur_mat.node_tree
+
+            cur_mat_nodes = edit_tree.nodes
+            tex_node = cur_mat_nodes.new('ShaderNodeTexImage')
+            tex_node.image = bpy.data.images.get(img_name)
+            tex_node.location = node_space.cursor_location
+
+            for n in cur_mat_nodes:
+                n.select = False
+            tex_node.select = True
+            cur_mat_nodes.active = tex_node
+
+            with bpy.context.temp_override(
+                area=area, region=node_region, space_data=node_space
+            ):
+                bpy.ops.node.translate_attach('INVOKE_DEFAULT')
+            return None
+        return None  # 取消注册计时器
+
+    return _deferred
+
+
 class XQFA_OT_detect_normal_format(bpy.types.Operator):
     """基于 Sobel 算子和全图向量化运算的法线格式诊断"""
     bl_idname = "xqfa.detect_normal_format"
@@ -228,49 +277,7 @@ class XQFA_OT_viewer_to_material(bpy.types.Operator):
         new_img.colorspace_settings.name = 'sRGB' if self.color_space == 'SRGB' else 'Non-Color'
 
         # 5. 延迟添加节点：等对话框关闭后 cursor_location 才会更新
-        img_name = new_img.name
-
-        def _deferred_add_node():
-            for area in bpy.context.screen.areas:
-                if area.type != 'NODE_EDITOR':
-                    continue
-                node_space = None
-                node_region = None
-                for space in area.spaces:
-                    if space.type == 'NODE_EDITOR':
-                        node_space = space
-                for region in area.regions:
-                    if region.type == 'WINDOW':
-                        node_region = region
-                if not node_space or not node_region:
-                    continue
-
-                # 优先添加到当前正在编辑的节点树（支持节点组内）
-                edit_tree = getattr(node_space, 'edit_tree', None) or getattr(node_space, 'node_tree', None)
-                if edit_tree is None:
-                    cur_mat = bpy.context.active_object.active_material
-                    if not cur_mat or not cur_mat.use_nodes:
-                        return None
-                    edit_tree = cur_mat.node_tree
-
-                cur_mat_nodes = edit_tree.nodes
-                tex_node = cur_mat_nodes.new('ShaderNodeTexImage')
-                tex_node.image = bpy.data.images.get(img_name)
-                tex_node.location = node_space.cursor_location
-
-                for n in cur_mat_nodes:
-                    n.select = False
-                tex_node.select = True
-                cur_mat_nodes.active = tex_node
-
-                with bpy.context.temp_override(
-                    area=area, region=node_region, space_data=node_space
-                ):
-                    bpy.ops.node.translate_attach('INVOKE_DEFAULT')
-                return None
-            return None  # 取消注册计时器
-
-        bpy.app.timers.register(_deferred_add_node, first_interval=0.05)
+        bpy.app.timers.register(_deferred_add_tex_node(new_img.name), first_interval=0.05)
 
         cs_label = "sRGB" if self.color_space == 'SRGB' else "Non-Color"
         self.report({'INFO'}, f"已创建打包图片 '{new_img.name}' ({new_img.size[0]}x{new_img.size[1]}, {cs_label})")
@@ -378,49 +385,7 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
         new_img.pack()
 
         # 5. 延迟添加节点：等对话框关闭后 cursor_location 才会更新
-        img_name = name
-
-        def _deferred_add_node():
-            for area in bpy.context.screen.areas:
-                if area.type != 'NODE_EDITOR':
-                    continue
-                node_space = None
-                node_region = None
-                for space in area.spaces:
-                    if space.type == 'NODE_EDITOR':
-                        node_space = space
-                for region in area.regions:
-                    if region.type == 'WINDOW':
-                        node_region = region
-                if not node_space or not node_region:
-                    continue
-
-                # 优先添加到当前正在编辑的节点树（支持节点组内）
-                edit_tree = getattr(node_space, 'edit_tree', None) or getattr(node_space, 'node_tree', None)
-                if edit_tree is None:
-                    cur_mat = bpy.context.active_object.active_material
-                    if not cur_mat or not cur_mat.use_nodes:
-                        return None
-                    edit_tree = cur_mat.node_tree
-
-                cur_mat_nodes = edit_tree.nodes
-                tex_node = cur_mat_nodes.new('ShaderNodeTexImage')
-                tex_node.image = bpy.data.images.get(img_name)
-                tex_node.location = node_space.cursor_location
-
-                for n in cur_mat_nodes:
-                    n.select = False
-                tex_node.select = True
-                cur_mat_nodes.active = tex_node
-
-                with bpy.context.temp_override(
-                    area=area, region=node_region, space_data=node_space
-                ):
-                    bpy.ops.node.translate_attach('INVOKE_DEFAULT')
-                return None
-            return None  # 取消注册计时器
-
-        bpy.app.timers.register(_deferred_add_node, first_interval=0.05)
+        bpy.app.timers.register(_deferred_add_tex_node(name), first_interval=0.05)
 
         color_hex = "#{:02x}{:02x}{:02x}".format(
             int(round(srgb[0] * 255)), int(round(srgb[1] * 255)), int(round(srgb[2] * 255)))
@@ -491,49 +456,7 @@ class XQFA_OT_duplicate_packed_image(bpy.types.Operator):
         new_img.colorspace_settings.name = src_img.colorspace_settings.name
 
         # 6. 延迟添加节点：等对话框关闭后 cursor_location 才会更新
-        img_name = name
-
-        def _deferred_add_node():
-            for area in bpy.context.screen.areas:
-                if area.type != 'NODE_EDITOR':
-                    continue
-                node_space = None
-                node_region = None
-                for space in area.spaces:
-                    if space.type == 'NODE_EDITOR':
-                        node_space = space
-                for region in area.regions:
-                    if region.type == 'WINDOW':
-                        node_region = region
-                if not node_space or not node_region:
-                    continue
-
-                # 优先添加到当前正在编辑的节点树（支持节点组内）
-                edit_tree = getattr(node_space, 'edit_tree', None) or getattr(node_space, 'node_tree', None)
-                if edit_tree is None:
-                    cur_mat = bpy.context.active_object.active_material
-                    if not cur_mat or not cur_mat.use_nodes:
-                        return None
-                    edit_tree = cur_mat.node_tree
-
-                cur_mat_nodes = edit_tree.nodes
-                tex_node = cur_mat_nodes.new('ShaderNodeTexImage')
-                tex_node.image = bpy.data.images.get(img_name)
-                tex_node.location = node_space.cursor_location
-
-                for n in cur_mat_nodes:
-                    n.select = False
-                tex_node.select = True
-                cur_mat_nodes.active = tex_node
-
-                with bpy.context.temp_override(
-                    area=area, region=node_region, space_data=node_space
-                ):
-                    bpy.ops.node.translate_attach('INVOKE_DEFAULT')
-                return None
-            return None  # 取消注册计时器
-
-        bpy.app.timers.register(_deferred_add_node, first_interval=0.05)
+        bpy.app.timers.register(_deferred_add_tex_node(name), first_interval=0.05)
 
         self.report({'INFO'}, f"已复制图像 '{src_img.name}' 为打包图像 '{name}' ({w}x{h})")
         return {'FINISHED'}
@@ -936,6 +859,38 @@ class XQFA_OT_toggle_view_transform(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class XQFA_OT_toggle_image_colorspace(bpy.types.Operator):
+    """切换活动图像节点的色彩空间：sRGB <-> Non-Color"""
+    bl_idname = "xqfa.toggle_image_colorspace"
+    bl_label = "切换图像色彩空间"
+    bl_description = ("切换活动图像节点的色彩空间：\n"
+                      "sRGB 切换为 Non-Color，其他格式（含 Non-Color）切换为 sRGB")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        node = _get_active_node(context)
+        return (node is not None and
+                node.type == 'TEX_IMAGE' and
+                node.image is not None)
+
+    def execute(self, context):
+        node = _get_active_node(context)
+        if not node or node.type != 'TEX_IMAGE' or not node.image:
+            self.report({'ERROR'}, "请先选择一个图像纹理节点")
+            return {'CANCELLED'}
+
+        img = node.image
+        current = img.colorspace_settings.name
+        if current == 'sRGB':
+            img.colorspace_settings.name = 'Non-Color'
+        else:
+            img.colorspace_settings.name = 'sRGB'
+
+        self.report({'INFO'}, f"'{img.name}' 色彩空间: {current} -> {img.colorspace_settings.name}")
+        return {'FINISHED'}
+
+
 def draw_external_edit_menu(self, context):
     """在节点编辑器右键菜单中添加外部编辑选项"""
     node = _get_active_node(context)
@@ -963,6 +918,7 @@ class XQFA_PT_material_tools(bpy.types.Panel):
         col.operator(XQFA_OT_duplicate_packed_image.bl_idname, icon='COPYDOWN')
         col.operator(XQFA_OT_extract_id_masks.bl_idname, icon='FILTER')
         col.operator(XQFA_OT_set_image_rgba.bl_idname, icon='COLOR')
+        col.operator(XQFA_OT_toggle_image_colorspace.bl_idname, icon='MOD_COLOR_BALANCE')
         col.operator(XQFA_OT_toggle_view_transform.bl_idname, icon='MOD_TONEMAP')
 
 classes = (
@@ -974,6 +930,7 @@ classes = (
     XQFA_OT_extract_id_masks,
     XQFA_OT_set_image_rgba,
     XQFA_OT_external_edit_image,
+    XQFA_OT_toggle_image_colorspace,
     XQFA_OT_toggle_view_transform,
     XQFA_PT_material_tools,
 )

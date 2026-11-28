@@ -2,12 +2,12 @@
 import bpy
 import numpy as np
 import time
-import os
-import csv
 from dataclasses import dataclass
 from typing import Dict, Tuple, Set, List, Optional
 from bpy.props import IntProperty, FloatProperty, PointerProperty
 from bpy_extras.io_utils import ImportHelper
+
+from ..common.csv_io import read_csv_file as _read_csv_file
 
 class XQFA_Utils:
     @staticmethod
@@ -18,25 +18,6 @@ class XQFA_Utils:
     def is_armature(scene, obj):
         return obj.type == "ARMATURE"
 
-
-def _read_csv_file(filepath):
-    """读取CSV文件，返回 (csv_data, error_message)"""
-    if not filepath or not os.path.exists(filepath):
-        return None, "请选择有效的CSV文件"
-
-    encodings = ['utf-8', 'gbk', 'utf-16']
-    for encoding in encodings:
-        try:
-            with open(filepath, 'r', newline='', encoding=encoding) as file:
-                reader = csv.reader(file)
-                csv_data = list(reader)
-            return csv_data, None
-        except UnicodeDecodeError:
-            continue
-        except Exception as e:
-            return None, f"导入CSV文件时出现错误: {e}"
-
-    return None, "无法解码CSV文件，请尝试转换为UTF-8编码"
 
 class XqfaShapeKeyPairItem(bpy.types.PropertyGroup):
     left_name: bpy.props.StringProperty(name="左")
@@ -449,6 +430,7 @@ class O_ShapeKeyMappingRemove(bpy.types.Operator):
     bl_idname = "xqfa.shape_key_mapping_remove"
     bl_label = "关闭映射"
     bl_description = "从列表中移除此映射记录"
+    bl_options = {'REGISTER', 'UNDO'}
 
     index: bpy.props.IntProperty()
 
@@ -467,6 +449,7 @@ class O_ShapeKeyMappingApply(bpy.types.Operator):
     bl_idname = "xqfa.shape_key_mapping_apply"
     bl_label = "应用映射"
     bl_description = "按映射关系重命名两个物体的形态键"
+    bl_options = {'REGISTER', 'UNDO'}
 
     index: bpy.props.IntProperty()
     direction: bpy.props.EnumProperty(
@@ -636,6 +619,7 @@ class O_ShapeKeysSortMatch(bpy.types.Operator):
                     "2. 缺少的形态键会新建空键\n"
                     "3. 已有的形态键会移动到对应位置\n"
                     "4. 多余的形态键会保留在最后")
+    bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         try:
@@ -766,6 +750,7 @@ class O_ShapeKeysSortMatch(bpy.types.Operator):
 class O_ShapeKeysRenameByOrder(bpy.types.Operator):
     bl_idname = "xqfa.shape_keys_rename_by_order"
     bl_label = "顺序重命名"
+    bl_options = {'REGISTER', 'UNDO'}
     bl_description = ("按照选择物体A的形态键顺序重命名活动物体B的形态键名称\n"
                      "操作逻辑:\n"
                      "1. 跳过基础形态键('Basis')\n"
@@ -970,6 +955,7 @@ class O_ShapeKeysSelectAffectedVertices(bpy.types.Operator):
 class O_ShapeKeysClean(bpy.types.Operator):
     bl_idname = "xqfa.shape_keys_clean"
     bl_label = "清理形态键"
+    bl_options = {'REGISTER', 'UNDO'}
     bl_description = ("删除所有不影响任何顶点的形态键（与基础形态键无差异的形态键）\n"
                      "仅保留有实际顶点偏移的形态键")
 
@@ -1087,6 +1073,7 @@ class O_ShapeKeysClean(bpy.types.Operator):
 class O_ShapeKeysTransfer(bpy.types.Operator):
     bl_idname = "xqfa.shape_keys_transfer"
     bl_label = "传递形态键"
+    bl_options = {'REGISTER', 'UNDO'}
     bl_description = "将选择物体A的所有形态键传递给活动物体B（顶点ID需一致）"
 
     def execute(self, context):
@@ -1367,8 +1354,8 @@ class O_ShapeKeysRenameByCSV(bpy.types.Operator, ImportHelper):
             try:
                 key_blocks[current_name].name = change_name
                 rename_count += 1
-            except:
-                print(f"{current_name} 不存在")
+            except Exception:
+                self.report({'WARNING'}, f"{current_name} 不存在，已跳过")
 
         # 存储映射记录
         scene = context.scene
@@ -1410,7 +1397,7 @@ class XQFA_OT_ApplyAsShapekey(bpy.types.Operator):
         # 检查目标物体
         try:
             obj = bpy.data.objects.get(context.scene.sk_source_mesh.name)
-        except:
+        except Exception:
             self.report({'ERROR'}, "似乎没有选择对象") 
             return {'FINISHED'}
             

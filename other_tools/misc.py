@@ -40,7 +40,7 @@ class XQFA_PT_Demo(bpy.types.Panel):
     def poll(cls, context):
         # 只有当主面板激活了此子面板时才显示
         return getattr(context.scene, 'active_xbone_subpanel', '') == 'OtherTools'
-    
+
     def draw(self, context):
         layout = self.layout
         col = layout.column()
@@ -483,7 +483,7 @@ class XQFA_OT_SelectWithChildren(bpy.types.Operator):
                     # 选择对象
                     obj.select_set(True)
                     select_count += 1
-                except:
+                except Exception:
                     pass
         
         # 设置活动对象为第一个选中的对象

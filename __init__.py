@@ -1,6 +1,5 @@
 # type: ignore
 import bpy
-import os
 bl_info = {
     "name" : "XqfaTools",
     "author" : "xqfa",
@@ -19,33 +18,8 @@ from .attribute_tools import vertex_groups, shapekey, uv, vertex_colors, face_bo
 from .other_tools import misc, rename_tools, uv_tools, wwmi_tools
 from .material_tools import material, material_snapshot
 
-class XqfaPreferences(bpy.types.AddonPreferences):
-    bl_idname = __package__
-
-    # 1. 定义一个辅助方法获取默认路径
-    def get_default_texconv_path():
-        # 获取当前文件（__init__.py）所在的目录
-        addon_dir = os.path.dirname(__file__)
-        # 拼接目标路径：插件目录/other_tools/texconv.exe
-        default_path = os.path.join(addon_dir, "other_tools", "texconv.exe")
-        return default_path
-
-    # 2. 将默认值设为计算出的路径
-    texconv_path: bpy.props.StringProperty(
-        name="texconv.exe 路径",
-        subtype='FILE_PATH',
-        description="用于转换 DDS 格式的工具路径",
-        default=get_default_texconv_path()
-    )
-
-    def draw(self, context):
-        layout = self.layout
-        layout.prop(self, "texconv_path")
-
-
 # 注册插件
 def register():
-    bpy.utils.register_class(XqfaPreferences)
     panel.register()
     bone_and_vertex_groups.register()
     bone_pose.register()
@@ -64,7 +38,6 @@ def register():
 
 # 注销插件
 def unregister():
-    bpy.utils.unregister_class(XqfaPreferences)
     panel.unregister()
     bone_and_vertex_groups.unregister()
     bone_pose.unregister()

@@ -28,6 +28,7 @@ class XQFA_PT_RenameTools(bpy.types.Panel):
         col.operator(XQFA_OT_ObjectNameToMaterial.bl_idname, icon="SYNTAX_ON")
         col.operator(XQFA_OT_MaterialToObjectName.bl_idname, icon="SYNTAX_OFF")
         col.operator(XQFA_OT_SearchReplaceObjectName.bl_idname, icon='FONT_DATA')
+        col.operator(XQFA_OT_CaseFormatObjectName.bl_idname, icon='OUTLINER_OB_FONT')
 
 
 # --- 算子 (Operators) ---
@@ -259,12 +260,94 @@ class XQFA_OT_SearchReplaceObjectName(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class XQFA_OT_CaseFormatObjectName(bpy.types.Operator):
+    """按统一规范转换选中物体名称的大小写"""
+    bl_idname = "xqfa.case_format_object_name"
+    bl_label = "名称大小写规范"
+    bl_description = "将选中物体名称转换为统一的大小写格式：首字母大写/每个单词首字母大写/全部大写/全部小写"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    mode: bpy.props.EnumProperty(
+        name="格式",
+        description="要应用的大小写格式",
+        items=[
+            ('FIRST', "首字母大写", "仅将名称的第一个字母大写，其余保持不变"),
+            ('TITLE', "单词首字母大写", "将每个单词（按 空格/_-. 分隔）的首字母大写"),
+            ('UPPER', "全部大写", "名称全部转换为大写"),
+            ('LOWER', "全部小写", "名称全部转换为小写"),
+        ],
+        default='FIRST',
+    )
+
+    include_materials: bpy.props.BoolProperty(
+        name="包含材质名称",
+        description="同时对选中网格物体的材质名执行相同转换",
+        default=True,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.selected_objects is not None and len(context.selected_objects) > 0
+
+    def invoke(self, context, event):
+        wm = context.window_manager
+        return wm.invoke_props_dialog(self, width=300)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "mode")
+        layout.prop(self, "include_materials")
+
+    def _convert(self, name):
+        if self.mode == 'FIRST':
+            return name[:1].upper() + name[1:]
+        if self.mode == 'TITLE':
+            # 大写每个分隔符（空格 _ - . ）后的首字母
+            return re.sub(r'(^|[\s_\-.])([a-z])', lambda m: m.group(1) + m.group(2).upper(), name)
+        if self.mode == 'UPPER':
+            return name.upper()
+        return name.lower()
+
+    def execute(self, context):
+        selected_objects = context.selected_objects
+
+        if not selected_objects:
+            self.report({'WARNING'}, "未选择任何物体")
+            return {'CANCELLED'}
+
+        rename_object_count = 0
+        rename_material_count = 0
+
+        for obj in selected_objects:
+            old_name = obj.name
+            new_name = self._convert(old_name)
+            if new_name != old_name:
+                obj.name = new_name
+                rename_object_count += 1
+                print(f"Renamed Object '{old_name}' -> '{new_name}'")
+
+            if self.include_materials and obj.type == 'MESH' and obj.data.materials:
+                for mat in obj.data.materials:
+                    if mat is None:
+                        continue
+                    old_mat_name = mat.name
+                    new_mat_name = self._convert(old_mat_name)
+                    if new_mat_name != old_mat_name:
+                        mat.name = new_mat_name
+                        rename_material_count += 1
+                        print(f"Renamed Material '{old_mat_name}' -> '{new_mat_name}'")
+
+        self.report({'INFO'}, f"已格式化 {rename_object_count} 个物体, {rename_material_count} 个材质")
+        return {'FINISHED'}
+
+
 classes = (
     XQFA_PT_RenameTools,
     XQFA_OT_AddNameAffix,
     XQFA_OT_ObjectNameToMaterial,
     XQFA_OT_MaterialToObjectName,
     XQFA_OT_SearchReplaceObjectName,
+    XQFA_OT_CaseFormatObjectName,
 )
 
 def register():

@@ -3,23 +3,22 @@ import bpy
 import math
 from mathutils import Euler, Matrix, Vector, Quaternion
 
-########################## Divider ##########################
-
-def _select_pose_bone(pose_bone, select=True):
-    """兼容 Blender 5.2+ 的骨骼选择函数。
-    
-    Blender 5.2 移除了 Bone.select 属性，改为使用 PoseBone.select。
-    """
-    if bpy.app.version >= (5, 2, 0):
-        pose_bone.select = select
-    else:
-        pose_bone.bone.select = select
+from ..common.bone_utils import (
+    select_pose_bone as _select_pose_bone,
+    order_selected_bones,
+    snap_matrix_to_orthogonal,
+    make_transform_prop_funcs,
+)
+from ..common.bone_copypaste import BoneTransformCopyPasteBase
 
 ########################## Divider ##########################
 
 # 骨骼变换数据剪贴板（模块级，无需注册）
 # 形如 {'POSITION': Vector, 'EULER': Euler, 'QUATERNION': Quaternion, 'MATRIX': Matrix, 'MATRIX_BASIS': Matrix}
 _bone_pose_clipboard = {}
+
+_pose_transform_funcs = make_transform_prop_funcs(lambda: bpy.context.active_pose_bone)
+
 
 class PG_BonePoseWorldProps(bpy.types.PropertyGroup):
     #注册切换矩阵显示的布尔值
@@ -92,47 +91,11 @@ class PG_BonePoseWorldProps(bpy.types.PropertyGroup):
     )
 
 
-    #姿态全局
-    def get_position(self):
-        active_bone = bpy.context.active_pose_bone
-        if active_bone:
-            return active_bone.matrix.translation
-        return (0.0, 0.0, 0.0)
-    def set_position(self, value):
-        active_bone = bpy.context.active_pose_bone
-        if active_bone:
-            active_bone.matrix.translation = value
-
-    def get_euler_rotation(self):
-        active_bone = bpy.context.active_pose_bone
-        if active_bone:
-            return active_bone.matrix.to_euler()
-        return (0.0, 0.0, 0.0)
-    def set_euler_rotation(self, value):
-        active_bone = bpy.context.active_pose_bone
-        if active_bone:
-            new_rotation = Euler(value, 'XYZ')
-            new_matrix = new_rotation.to_matrix().to_4x4()
-            new_matrix.translation = active_bone.matrix.translation
-            active_bone.matrix = new_matrix
-            
-    def get_quaternion_rotation(self):
-        active_bone = bpy.context.active_pose_bone
-        if active_bone:
-            return active_bone.matrix.to_quaternion()
-        return Quaternion()
-    def set_quaternion_rotation(self, value):
-        active_bone = bpy.context.active_pose_bone
-        if active_bone:
-            new_quat = Quaternion(value)
-            new_matrix = new_quat.to_matrix().to_4x4()
-            new_matrix.translation = active_bone.matrix.translation
-            active_bone.matrix = new_matrix
-                        
+    #姿态全局（getter/setter 复用 common.bone_utils.make_transform_prop_funcs）
     position: bpy.props.FloatVectorProperty(
         name="Position",
-        get=get_position,
-        set=set_position,
+        get=_pose_transform_funcs['get_position'],
+        set=_pose_transform_funcs['set_position'],
         subtype='TRANSLATION',
         unit='LENGTH',
         size=3,
@@ -141,8 +104,8 @@ class PG_BonePoseWorldProps(bpy.types.PropertyGroup):
     
     euler_rotation: bpy.props.FloatVectorProperty(
         name="Euler Rotation",
-        get=get_euler_rotation,
-        set=set_euler_rotation,
+        get=_pose_transform_funcs['get_euler_rotation'],
+        set=_pose_transform_funcs['set_euler_rotation'],
         subtype='EULER',
         unit='ROTATION',
         size=3,
@@ -151,8 +114,8 @@ class PG_BonePoseWorldProps(bpy.types.PropertyGroup):
     
     quaternion_rotation: bpy.props.FloatVectorProperty(
         name="Quaternion Rotation",
-        get=get_quaternion_rotation,
-        set=set_quaternion_rotation,
+        get=_pose_transform_funcs['get_quaternion_rotation'],
+        set=_pose_transform_funcs['set_quaternion_rotation'],
         subtype='QUATERNION',
         unit='NONE',
         size=4,  # 四元数具有四个分量
@@ -164,42 +127,22 @@ class O_BonePoseUpRight(bpy.types.Operator):
     bl_idname = "xqfa.pose_upright"
     bl_label = "自动摆正"
     bl_description = "选择当前朝向相近的正交方向 by 夜曲"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        if context.mode != 'POSE':
+            cls.poll_message_set("需在姿态模式下使用")
+            return False
+        return bool(context.selected_pose_bones)
 
     def execute(self, context):
-        target_angles = [-180, -90, 0, 90, 180]
         obj = context.active_object
         if obj and obj.type == 'ARMATURE':
             if context.selected_pose_bones:
-                order_selected_pose_bones = []
-                for bone1 in obj.pose.bones:
-                    for bone2 in context.selected_pose_bones:
-                        if bone1 == bone2:
-                            order_selected_pose_bones.append(bone1)
-
-                for bone in order_selected_pose_bones:
-                    # 获取原始缩放
-                    original_scale = bone.matrix.to_scale()
-                    
-                    # 计算新旋转
-                    angles_radians = bone.matrix.to_euler()
-                    angles_degrees = (math.degrees(angles_radians.x), math.degrees(angles_radians.y), math.degrees(angles_radians.z))
-                    x, y, z = angles_degrees
-                    x = min(target_angles, key=lambda n: abs(n - x))
-                    y = min(target_angles, key=lambda n: abs(n - y))
-                    z = min(target_angles, key=lambda n: abs(n - z))
-                    
-                    new_rotation = Euler((math.radians(x), math.radians(y), math.radians(z)), 'XYZ')
-                    new_matrix = new_rotation.to_matrix().to_4x4()
-                    
-                    # 应用原始缩放
-                    new_matrix @= Matrix.Scale(original_scale[0], 4, (1, 0, 0))
-                    new_matrix @= Matrix.Scale(original_scale[1], 4, (0, 1, 0))
-                    new_matrix @= Matrix.Scale(original_scale[2], 4, (0, 0, 1))
-                    
-                    # 保持原始位置
-                    new_matrix.translation = bone.matrix.translation
-                    
-                    bone.matrix = new_matrix
+                for bone in order_selected_bones(obj.pose.bones,
+                                                 context.selected_pose_bones):
+                    bone.matrix = snap_matrix_to_orthogonal(bone.matrix)
                     bpy.context.view_layer.update()
 
         return {"FINISHED"}
@@ -255,6 +198,17 @@ class O_BonePoseAutoStraighten(bpy.types.Operator):
 class O_BonePoseApply(bpy.types.Operator):
     bl_idname = "xqfa.pose_apply"
     bl_label = "应用骨架和姿态"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            return False
+        if not hasattr(bpy.ops.sk, 'apply_mods_sk'):
+            cls.poll_message_set("需要安装 SKkeeper 插件")
+            return False
+        return True
     bl_description = ""
     def execute(self, context):
         # 获取当前骨架的名称
@@ -284,14 +238,14 @@ class O_BonePoseApply(bpy.types.Operator):
             try:
                 child.hide_set(False)
                 child.hide_viewport = False
-            except:
+            except Exception:
                 self.report({'WARNING'}, f"无法显示物体 {child.name}，已跳过")
                 continue
 
             # 将子级物体设为活动对象
             try:
                 bpy.context.view_layer.objects.active = child
-            except:
+            except Exception:
                 self.report({'WARNING'}, f"无法设为活动物体 {child.name}，已跳过")
                 continue
 
@@ -345,10 +299,11 @@ class O_BonePoseApply(bpy.types.Operator):
         # 将骨架设为活动对象
         bpy.context.view_layer.objects.active = armature
         try:
-            for fc in armature.animation_data.action.fcurves:
+            action = armature.animation_data.action
+            for fc in list(action.fcurves):
                 # 删除关键帧
-                armature.animation_data.action.fcurves.remove(fc)
-        except:
+                action.fcurves.remove(fc)
+        except AttributeError:
             self.report({'INFO'}, "没有可删除的关键帧")
         # 进入姿态模式
         bpy.ops.object.mode_set(mode='POSE')
@@ -391,29 +346,31 @@ class O_SwapPoseRest(bpy.types.Operator):
         # 获取编辑模式下的骨骼数据
         edit_bones = armature.data.edit_bones
         
-        # 遍历所有需要处理的骨骼
+        # 一次性保存原静置矩阵，并把静置位置改为原姿态位置
+        # （避免逐骨骼切换模式：模式切换会触发数据重建，骨骼多时极慢）
+        original_rest = {}
         for bone_name, transforms in original_transforms.items():
             edit_bone = edit_bones.get(bone_name)
             if edit_bone:
-                # 保存原始的静置位置数据
-                original_matrix = edit_bone.matrix.copy()  # 骨骼变换矩阵
-                
-                # 将静置位置设置为当前姿态位置
-                pose_matrix = transforms['matrix']
-                edit_bone.matrix = pose_matrix
-                
-                # 切换回姿态模式设置新的姿态
-                bpy.ops.object.mode_set(mode='POSE')
-                
-                # 将姿态设置为原始的静置位置
-                pose_bone = armature.pose.bones[bone_name]
-                pose_bone.matrix = original_matrix
-                
-                # 切换回编辑模式处理下一个骨骼
-                bpy.ops.object.mode_set(mode='EDIT')
-        
-        # 完成后返回姿态模式
+                original_rest[bone_name] = edit_bone.matrix.copy()
+                edit_bone.matrix = transforms['matrix']
+
+        # 一次性回到姿态模式，把姿态设置为原静置位置
         bpy.ops.object.mode_set(mode='POSE')
+
+        def _rest_depth(name):
+            # 沿父级链计算深度，父级优先赋值，保证 pose_bone.matrix 的父级依赖计算正确
+            depth = 0
+            pb = armature.pose.bones.get(name)
+            while pb and pb.parent:
+                depth += 1
+                pb = pb.parent
+            return depth
+
+        for bone_name in sorted(original_rest, key=_rest_depth):
+            pose_bone = armature.pose.bones.get(bone_name)
+            if pose_bone:
+                pose_bone.matrix = original_rest[bone_name]
         
         # 报告操作结果
         self.report({'INFO'}, f"已交换{len(pose_bones)}根骨骼的姿态和静置位置")
@@ -954,121 +911,36 @@ class O_BonePoseRemoveAllConstraints(bpy.types.Operator):
         self.report({'INFO'}, f"已从 {len(selected_bones)} 根骨骼上移除 {removed_count} 个约束")
         return {'FINISHED'}
 
-class O_BonePoseCopyPaste(bpy.types.Operator):
+class O_BonePoseCopyPaste(BoneTransformCopyPasteBase):
     """复制/粘贴骨骼变换数据（位置、欧拉、四元数、矩阵、姿态变换矩阵）"""
     bl_idname = "xqfa.pose_copy_paste"
-    bl_label = "复制/粘贴"
-    bl_description = "复制或粘贴骨骼变换数据"
-    bl_options = {'REGISTER', 'UNDO'}
 
-    data_type: bpy.props.EnumProperty(
-        name="数据类型",
-        items=[
-            ('POSITION', "位置", ""),
-            ('EULER', "欧拉", ""),
-            ('QUATERNION', "四元数", ""),
-            ('MATRIX', "矩阵", ""),
-            ('MATRIX_BASIS', "姿态变换矩阵", ""),
-        ],
-    )
-    action: bpy.props.EnumProperty(
-        name="操作",
-        items=[
-            ('COPY', "复制", ""),
-            ('PASTE', "粘贴", ""),
-        ],
-    )
-    paste_order: bpy.props.EnumProperty(
-        name="粘贴顺序",
-        description="粘贴到多根骨骼时的应用顺序（父级到子级或子级到父级）",
-        items=[
-            ('NONE', "默认", "按选择顺序粘贴"),
-            ('PARENT_TO_CHILD', "父到子", "先粘贴父级骨骼，再粘贴子级骨骼"),
-            ('CHILD_TO_PARENT', "子到父", "先粘贴子级骨骼，再粘贴父级骨骼"),
-        ],
-        default='NONE',
-    )
-
-    # 数据类型中文名，用于 report
-    _LABELS = {
+    clipboard = _bone_pose_clipboard
+    data_type_items = [
+        ('POSITION', "位置", ""),
+        ('EULER', "欧拉", ""),
+        ('QUATERNION', "四元数", ""),
+        ('MATRIX', "矩阵", ""),
+        ('MATRIX_BASIS', "姿态变换矩阵", ""),
+    ]
+    labels = {
         'POSITION': '位置', 'EULER': '欧拉',
         'QUATERNION': '四元数', 'MATRIX': '矩阵',
         'MATRIX_BASIS': '姿态变换矩阵',
     }
 
     @classmethod
-    def poll(cls, context):
+    def poll_context(cls, context):
         return (context.object and
                 context.object.type == 'ARMATURE' and
                 context.object.mode == 'POSE' and
                 context.active_pose_bone)
 
-    def execute(self, context):
-        bone = context.active_pose_bone
-        dt = self.data_type
-        act = self.action
-        label = self._LABELS[dt]
+    def get_active_bone(self, context):
+        return context.active_pose_bone
 
-        if act == 'COPY':
-            if dt == 'POSITION':
-                _bone_pose_clipboard['POSITION'] = bone.matrix.translation.copy()
-            elif dt == 'EULER':
-                _bone_pose_clipboard['EULER'] = bone.matrix.to_euler().copy()
-            elif dt == 'QUATERNION':
-                _bone_pose_clipboard['QUATERNION'] = bone.matrix.to_quaternion().copy()
-            elif dt == 'MATRIX':
-                _bone_pose_clipboard['MATRIX'] = bone.matrix.copy()
-            elif dt == 'MATRIX_BASIS':
-                _bone_pose_clipboard['MATRIX_BASIS'] = bone.matrix_basis.copy()
-            self.report({'INFO'}, f"已复制{label}")
-            return {'FINISHED'}
-
-        # PASTE：对所有选中骨骼生效
-        if dt not in _bone_pose_clipboard:
-            self.report({'WARNING'}, f"剪贴板中无{label}数据")
-            return {'CANCELLED'}
-
-        target_bones = context.selected_pose_bones or [bone]
-        # 按父子级关系排序
-        paste_order = self.paste_order
-        if paste_order != 'NONE':
-            selected_names = {b.name for b in target_bones}
-            def selected_ancestor_count(bone):
-                count = 0
-                parent = bone.parent
-                while parent is not None:
-                    if parent.name in selected_names:
-                        count += 1
-                    parent = parent.parent
-                return count
-            target_bones = sorted(target_bones, key=selected_ancestor_count)
-            if paste_order == 'CHILD_TO_PARENT':
-                target_bones = list(reversed(target_bones))
-
-        value = _bone_pose_clipboard[dt]
-        pasted_count = 0
-        for pbone in target_bones:
-            if dt == 'POSITION':
-                new_matrix = pbone.matrix.copy()
-                new_matrix.translation = value
-                pbone.matrix = new_matrix
-            elif dt == 'EULER':
-                new_matrix = value.to_matrix().to_4x4()
-                new_matrix.translation = pbone.matrix.translation
-                pbone.matrix = new_matrix
-            elif dt == 'QUATERNION':
-                new_matrix = value.to_matrix().to_4x4()
-                new_matrix.translation = pbone.matrix.translation
-                pbone.matrix = new_matrix
-            elif dt == 'MATRIX':
-                pbone.matrix = value.copy()
-            elif dt == 'MATRIX_BASIS':
-                pbone.matrix_basis = value.copy()
-            pasted_count += 1
-            context.view_layer.update()
-
-        self.report({'INFO'}, f"已粘贴{label}到 {pasted_count} 根骨骼")
-        return {'FINISHED'}
+    def get_selected_bones(self, context):
+        return context.selected_pose_bones
 
 
 class P_BonePose(bpy.types.Panel):

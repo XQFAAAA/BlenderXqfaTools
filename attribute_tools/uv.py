@@ -10,11 +10,12 @@ class DATA_PT_uv_map_tools(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'XQFA'
+    bl_order = 10
 
     @classmethod
     def poll(cls, context):
-        # 只有当主面板激活了此子面板时才显示
-        return getattr(context.scene, 'active_xbone_subpanel', '') == 'AttributeTools'
+        # 只有下拉列表选中“UV贴图”时才显示
+        return getattr(context.scene, 'active_xbone_subpanel', '') == 'UVMap'
 
     def draw(self, context):
         layout = self.layout

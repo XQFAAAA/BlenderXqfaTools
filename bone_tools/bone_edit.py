@@ -408,11 +408,15 @@ class P_BoneEdit(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'XQFA'
+    bl_order = 1
 
     @classmethod
     def poll(cls, context):
-        # 只有当主面板激活了此子面板时才显示
-        return getattr(context.scene, 'active_xbone_subpanel', '') == 'BoneTools'
+        # 进入骨架编辑模式时自动显示
+        obj = context.active_object
+        return (obj is not None
+                and obj.type == 'ARMATURE'
+                and context.mode == 'EDIT_ARMATURE')
 
     def draw(self, context):
         layout = self.layout

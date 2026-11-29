@@ -879,12 +879,15 @@ class P_BonePose(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'XQFA'  # 这里设置自定义标签的名称
+    bl_order = 1
 
     @classmethod
     def poll(cls, context):
-        # 只有当主面板激活了此子面板时才显示
-        # 使用getattr避免属性不存在时报错
-        return getattr(context.scene, 'active_xbone_subpanel', '') == 'BoneTools'
+        # 进入骨架姿态模式时自动显示
+        obj = context.active_object
+        return (obj is not None
+                and obj.type == 'ARMATURE'
+                and context.mode == 'POSE')
 
     def draw(self, context):
         layout = self.layout

@@ -10,11 +10,12 @@ class XQFA_PT_WWMI(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'XQFA'
+    bl_order = 10
 
     @classmethod
     def poll(cls, context):
-        # 只有当主面板激活了其他工具子面板时才显示
-        return getattr(context.scene, 'active_xbone_subpanel', '') == 'OtherTools'
+        # 只有下拉列表选中“WWMI”时才显示
+        return getattr(context.scene, 'active_xbone_subpanel', '') == 'WWMI'
 
     def draw(self, context):
         layout = self.layout

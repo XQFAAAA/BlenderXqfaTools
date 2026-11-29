@@ -8,10 +8,11 @@ class DATA_PT_face_bool_tools(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'XQFA'
+    bl_order = 10
 
     @classmethod
     def poll(cls, context):
-        return getattr(context.scene, 'active_xbone_subpanel', '') == 'AttributeTools'
+        return getattr(context.scene, 'active_xbone_subpanel', '') == 'FaceGroups'
 
     def draw(self, context):
         layout = self.layout

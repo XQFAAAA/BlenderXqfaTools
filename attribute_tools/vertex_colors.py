@@ -361,10 +361,11 @@ class DATA_PT_color_attribute_tools(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'XQFA'
+    bl_order = 10
 
     @classmethod
     def poll(cls, context):
-        return getattr(context.scene, 'active_xbone_subpanel', '') == 'AttributeTools'
+        return getattr(context.scene, 'active_xbone_subpanel', '') == 'VertexColors'
 
     def draw(self, context):
         layout = self.layout

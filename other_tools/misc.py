@@ -35,11 +35,12 @@ class XQFA_PT_Demo(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'XQFA'
+    bl_order = 10
 
     @classmethod
     def poll(cls, context):
-        # 只有当主面板激活了此子面板时才显示
-        return getattr(context.scene, 'active_xbone_subpanel', '') == 'OtherTools'
+        # 只有下拉列表选中“测试”时才显示
+        return getattr(context.scene, 'active_xbone_subpanel', '') == 'Misc'
 
     def draw(self, context):
         layout = self.layout

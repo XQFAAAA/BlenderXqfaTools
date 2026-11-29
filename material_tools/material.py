@@ -150,15 +150,17 @@ class XQFA_OT_ensure_material(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.selected_objects is not None
+        return context.selected_objects is not None and any(
+            hasattr(obj.data, 'materials') for obj in context.selected_objects
+        )
 
     def execute(self, context):
         created_count = 0
         assigned_count = 0
         
         for obj in context.selected_objects:
-            # 只处理网格或可以拥有材质的物体类型
-            if obj.type not in {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'}:
+            # 只处理数据块支持材质的物体类型（META 等数据块无 materials 属性）
+            if obj.type not in {'MESH', 'CURVE', 'SURFACE', 'FONT'}:
                 continue
                 
             # 检查物体是否有材质槽且槽位中是否有材质
@@ -618,7 +620,19 @@ class XQFA_OT_extract_id_masks(bpy.types.Operator):
             print(f"ID遮罩 {i + 1:2d}: {hex_str} 占比 {ratio:.2f}% -> {mask_name}")
 
         # 3. 创建节点组：图像遮罩经混合链合成，结果作为第一个输出
-        group = bpy.data.node_groups.new(name=f"{img.name}_mask", type='ShaderNodeTree')
+        # 先按名查找，存在则清空复用，避免重复执行堆积 .001 垃圾组
+        group = bpy.data.node_groups.get(f"{img.name}_mask")
+        if group is not None and getattr(group, 'type', '') != 'SHADER':
+            group = None
+        if group is None:
+            group = bpy.data.node_groups.new(name=f"{img.name}_mask", type='ShaderNodeTree')
+        else:
+            group.nodes.clear()
+            try:
+                group.interface.clear()
+            except AttributeError:
+                group.inputs.clear()
+                group.outputs.clear()
         # Blender 5.x 中组输入/输出节点为通用 NodeGroupInput/Output，旧版为 ShaderNode*
         try:
             group_output = group.nodes.new('NodeGroupOutput')
@@ -787,9 +801,6 @@ class XQFA_OT_set_image_rgba(bpy.types.Operator):
             pixels[i::nch] = self.values[i]
         img.pixels.foreach_set(pixels)
         img.update()
-        # # 生成/打包且无外部文件的图像，重新打包以持久化修改
-        # if img.packed_file is not None and not img.filepath:
-        #     img.pack()
 
         applied = "/".join("RGBA"[i] for i in valid)
         self.report({'INFO'}, f"已设置 '{img.name}' 的 {applied} 通道")
@@ -938,11 +949,19 @@ classes = (
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
-    bpy.types.NODE_MT_context_menu.append(draw_external_edit_menu)
+    try:
+        bpy.types.NODE_MT_context_menu.append(draw_external_edit_menu)
+    except RuntimeError:
+        # 热重载时菜单项可能已存在
+        pass
 
 
 def unregister():
-    bpy.types.NODE_MT_context_menu.remove(draw_external_edit_menu)
+    try:
+        bpy.types.NODE_MT_context_menu.remove(draw_external_edit_menu)
+    except RuntimeError:
+        # 热重载时菜单项可能已被移除
+        pass
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 

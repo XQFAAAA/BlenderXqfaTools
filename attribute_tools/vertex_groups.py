@@ -183,10 +183,71 @@ class O_VertexGroupMappingRemove(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _rename_bones_safe(armature_obj: bpy.types.Object, renames: List[Tuple[str, str]]) -> Tuple[int, int]:
+    """
+    两阶段安全重命名骨架物体的骨骼（通过 pose.bones，可在对象模式下执行），
+    逻辑与 _rename_vgs_safe 一致：先改为唯一临时名，再统一改为最终目标名，
+    避免重命名循环或目标名被占用时产生 .001 后缀。
+
+    返回 (renamed, skipped)：renamed 为找到并处理的骨骼数，skipped 为未找到的骨骼数。
+    """
+    renamed = 0
+    skipped = 0
+    pose_bones = armature_obj.pose.bones
+
+    to_rename: List[Tuple[object, str]] = []
+    target_names: Set[str] = set()
+
+    for old, new in renames:
+        pb = pose_bones.get(old)
+        if pb is None:
+            skipped += 1
+            continue
+        renamed += 1
+        if old != new:
+            to_rename.append((pb, new))
+            target_names.add(new)
+
+    if not to_rename:
+        return renamed, skipped
+
+    renaming_names = {pb.name for pb, _ in to_rename}
+    blockers = [
+        pb for pb in pose_bones
+        if pb.name in target_names and pb.name not in renaming_names
+    ]
+
+    # 阶段1：待改名骨骼 + 阻碍骨骼 -> 唯一临时名
+    tmp_records = []
+    used_tmp = {pb.name for pb in pose_bones}
+    for pb, final_name in to_rename:
+        tmp_name = f"__xqfa_tmp_{len(tmp_records)}__"
+        while tmp_name in used_tmp:
+            tmp_name += "_"
+        used_tmp.add(tmp_name)
+        pb.name = tmp_name
+        tmp_records.append((pb, final_name))
+    for pb in blockers:
+        tmp_name = f"__xqfa_tmp_{len(tmp_records)}__"
+        while tmp_name in used_tmp:
+            tmp_name += "_"
+        used_tmp.add(tmp_name)
+        orig_name = pb.name
+        pb.name = tmp_name
+        # 阻碍骨骼让出目标名：加 .001 后缀
+        tmp_records.append((pb, orig_name + ".001"))
+
+    # 阶段2：临时名 -> 最终目标名
+    for pb, final_name in tmp_records:
+        pb.name = final_name
+
+    return renamed, skipped
+
+
 class O_VertexGroupMappingApply(bpy.types.Operator):
     bl_idname = "xqfa.vertex_group_mapping_apply"
     bl_label = "应用映射"
-    bl_description = "按映射关系重命名选中物体的顶点组"
+    bl_description = "按映射关系重命名选中物体的顶点组（网格改顶点组，骨架改骨骼）"
     bl_options = {'REGISTER', 'UNDO'}
 
     index: bpy.props.IntProperty()
@@ -207,8 +268,9 @@ class O_VertexGroupMappingApply(bpy.types.Operator):
         item = mappings[self.index]
 
         selected_objs = [o for o in context.selected_objects if o.type == 'MESH' and o.vertex_groups]
-        if not selected_objs:
-            self.report({'ERROR'}, "请先选择有顶点组的网格物体")
+        selected_armatures = [o for o in context.selected_objects if o.type == 'ARMATURE' and o.pose and o.pose.bones]
+        if not selected_objs and not selected_armatures:
+            self.report({'ERROR'}, "请先选择有顶点组的网格物体或有骨骼的骨架物体")
             return {'CANCELLED'}
 
         if self.direction == "LEFT_TO_RIGHT":
@@ -228,7 +290,15 @@ class O_VertexGroupMappingApply(bpy.types.Operator):
                 total_renamed += obj_renamed
                 affected_objs += 1
 
-        self.report({'INFO'}, f"影响 {affected_objs}/{len(selected_objs)} 个物体：已重命名 {total_renamed} 项，跳过 {total_skipped} 项")
+        for obj in selected_armatures:
+            bone_renamed, bone_skipped = _rename_bones_safe(obj, lookup)
+            total_skipped += bone_skipped
+            if bone_renamed > 0:
+                total_renamed += bone_renamed
+                affected_objs += 1
+
+        total_objs = len(selected_objs) + len(selected_armatures)
+        self.report({'INFO'}, f"影响 {affected_objs}/{total_objs} 个物体：已重命名 {total_renamed} 项，跳过 {total_skipped} 项")
         return {'FINISHED'}
 
 
@@ -417,8 +487,16 @@ class O_VertexGroupsDelNoneSelected(bpy.types.Operator):
     def execute(self, context):
         total_removed = 0
         removed_names = []
-        for obj in context.selected_objects:
-            if obj and obj.type == 'MESH':
+
+        # 统计所有选中网格的顶点总数，用一条进度条覆盖全部物体
+        mesh_objs = [obj for obj in context.selected_objects if obj and obj.type == 'MESH']
+        total_verts = sum(len(obj.data.vertices) for obj in mesh_objs)
+
+        wm = context.window_manager
+        wm.progress_begin(0, max(total_verts, 1))
+        done = 0
+        try:
+            for obj in mesh_objs:
                 vertex_groups = obj.vertex_groups
                 mesh = obj.data
 
@@ -432,12 +510,17 @@ class O_VertexGroupsDelNoneSelected(bpy.types.Operator):
                         group_name = vertex_groups[group_index].name
                         weight = group.weight
                         vertex_group_info[group_name].append((vertex.index, weight))
+                    done += 1
+                    if done % 1024 == 0:
+                        wm.progress_update(done)
 
                 for group_name, vertex_info in vertex_group_info.items():
                     if not vertex_info:
                         obj.vertex_groups.remove(obj.vertex_groups[group_name])
                         removed_names.append(f"[{obj.name}] {group_name}")
                         total_removed += 1
+        finally:
+            wm.progress_end()
 
         if total_removed > 0:
             detail = "; ".join(removed_names)

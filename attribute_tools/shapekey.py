@@ -1041,22 +1041,33 @@ class O_ShapeKeysClean(bpy.types.Operator):
         removed_names = []
         kept_names = []
 
-        for sk in key_blocks:
-            if sk == sk.relative_key:
-                kept_names.append(sk.name)
-                continue
+        # 遍历形态键与基础形态键逐顶点比对（带进度反馈）
+        wm = bpy.context.window_manager
+        total_keys = len(key_blocks)
+        wm.progress_begin(0, total_keys)
+        try:
+            step = max(1, total_keys // 20)
+            for sk_index, sk in enumerate(key_blocks):
+                if sk == sk.relative_key:
+                    kept_names.append(sk.name)
+                    continue
 
-            sk_coords = np.zeros(total_verts * 3)
-            sk.data.foreach_get('co', sk_coords)
-            sk_coords = sk_coords.reshape(-1, 3)
+                sk_coords = np.zeros(total_verts * 3)
+                sk.data.foreach_get('co', sk_coords)
+                sk_coords = sk_coords.reshape(-1, 3)
 
-            diffs = np.linalg.norm(sk_coords - base_coords, axis=1)
-            max_diff = np.max(diffs)
+                diffs = np.linalg.norm(sk_coords - base_coords, axis=1)
+                max_diff = np.max(diffs)
 
-            if max_diff <= threshold:
-                removed_names.append(sk.name)
-            else:
-                kept_names.append(sk.name)
+                if max_diff <= threshold:
+                    removed_names.append(sk.name)
+                else:
+                    kept_names.append(sk.name)
+
+                if sk_index % step == 0:
+                    wm.progress_update(sk_index)
+        finally:
+            wm.progress_end()
 
         # 从后往前删除，避免索引变化问题
         for name in reversed(removed_names):

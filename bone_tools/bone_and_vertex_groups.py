@@ -1,5 +1,6 @@
 # type: ignore
 import bpy 
+import os
 import re
 from bpy_extras.io_utils import ImportHelper
 from ..common.bone_utils import select_pose_bone as _select_pose_bone
@@ -7,12 +8,12 @@ from ..common.csv_io import read_csv_file as _read_csv_file
 
 ########################## Divider ##########################
 
-class ObjType(bpy.types.Operator):
-    def is_mesh(scene, obj):
-        return obj.type == "MESH"
-    
-    def is_armature(scene, obj):
-        return obj.type == "ARMATURE"
+def has_mesh_poll(self, object):
+    return object.type == "MESH"
+
+
+def has_armature_poll(self, object):
+    return object.type == "ARMATURE"
 
 
 class O_NoVgDelBone(bpy.types.Operator):
@@ -304,29 +305,37 @@ class BONE_OT_merge_to_parent(bpy.types.Operator):
         bpy.ops.object.mode_set(mode='EDIT')
         bones_to_remove = []
         
-        for bone_name, parent_name in merge_pairs:
-            edit_bone = armature.data.edit_bones.get(bone_name)
-            if not edit_bone:
-                continue
-            
-            # 将所有子骨骼的父级设置为当前骨骼的父级
-            parent_eb = armature.data.edit_bones.get(parent_name)
-            if parent_eb:
-                for child in edit_bone.children:
-                    child.parent = parent_eb
-            
-            # 处理顶点组
-            for obj in armature_objs:
-                if bone_name not in obj.vertex_groups:
-                    obj.vertex_groups.new(name=bone_name)
-                if parent_name not in obj.vertex_groups:
-                    obj.vertex_groups.new(name=parent_name)
-                merge_vertex_groups(obj, bone_name, parent_name)
-                if bone_name in obj.vertex_groups:
-                    obj.vertex_groups.remove(obj.vertex_groups[bone_name])
-            
-            bones_to_remove.append(edit_bone)
-        
+        wm = context.window_manager
+        wm.progress_begin(0, len(merge_pairs))
+        try:
+            step = max(1, len(merge_pairs) // 20)
+            for pair_index, (bone_name, parent_name) in enumerate(merge_pairs):
+                edit_bone = armature.data.edit_bones.get(bone_name)
+                if not edit_bone:
+                    continue
+
+                # 将所有子骨骼的父级设置为当前骨骼的父级
+                parent_eb = armature.data.edit_bones.get(parent_name)
+                if parent_eb:
+                    for child in edit_bone.children:
+                        child.parent = parent_eb
+
+                # 处理顶点组
+                for obj in armature_objs:
+                    if bone_name not in obj.vertex_groups:
+                        obj.vertex_groups.new(name=bone_name)
+                    if parent_name not in obj.vertex_groups:
+                        obj.vertex_groups.new(name=parent_name)
+                    merge_vertex_groups(obj, bone_name, parent_name)
+                    if bone_name in obj.vertex_groups:
+                        obj.vertex_groups.remove(obj.vertex_groups[bone_name])
+
+                bones_to_remove.append(edit_bone)
+                if pair_index % step == 0:
+                    wm.progress_update(pair_index)
+        finally:
+            wm.progress_end()
+
         # 批量删除骨骼
         for eb in bones_to_remove:
             armature.data.edit_bones.remove(eb)
@@ -372,30 +381,38 @@ class BONE_OT_merge_to_active(bpy.types.Operator):
         bpy.ops.object.mode_set(mode='EDIT')
         bones_to_remove = []
         
-        for bone in sorted_bones:
-            bone_name = bone.name
-            edit_bone = armature.data.edit_bones.get(bone_name)
-            if not edit_bone:
-                continue
-            
-            # 将所有子骨骼的父级设置为活动骨骼
-            active_eb = armature.data.edit_bones.get(active_bone_name)
-            if active_eb:
-                for child in edit_bone.children:
-                    child.parent = active_eb
-            
-            # 处理顶点组
-            for obj in armature_objs:
-                if bone_name not in obj.vertex_groups:
-                    obj.vertex_groups.new(name=bone_name)
-                if active_bone_name not in obj.vertex_groups:
-                    obj.vertex_groups.new(name=active_bone_name)
-                merge_vertex_groups(obj, bone_name, active_bone_name)
-                if bone_name in obj.vertex_groups:
-                    obj.vertex_groups.remove(obj.vertex_groups[bone_name])
-            
-            bones_to_remove.append(edit_bone)
-        
+        wm = context.window_manager
+        wm.progress_begin(0, len(sorted_bones))
+        try:
+            step = max(1, len(sorted_bones) // 20)
+            for pair_index, bone in enumerate(sorted_bones):
+                bone_name = bone.name
+                edit_bone = armature.data.edit_bones.get(bone_name)
+                if not edit_bone:
+                    continue
+
+                # 将所有子骨骼的父级设置为活动骨骼
+                active_eb = armature.data.edit_bones.get(active_bone_name)
+                if active_eb:
+                    for child in edit_bone.children:
+                        child.parent = active_eb
+
+                # 处理顶点组
+                for obj in armature_objs:
+                    if bone_name not in obj.vertex_groups:
+                        obj.vertex_groups.new(name=bone_name)
+                    if active_bone_name not in obj.vertex_groups:
+                        obj.vertex_groups.new(name=active_bone_name)
+                    merge_vertex_groups(obj, bone_name, active_bone_name)
+                    if bone_name in obj.vertex_groups:
+                        obj.vertex_groups.remove(obj.vertex_groups[bone_name])
+
+                bones_to_remove.append(edit_bone)
+                if pair_index % step == 0:
+                    wm.progress_update(pair_index)
+        finally:
+            wm.progress_end()
+
         # 批量删除骨骼
         for eb in bones_to_remove:
             armature.data.edit_bones.remove(eb)
@@ -434,27 +451,35 @@ class VG_OT_merge_to_parent(bpy.types.Operator):
         sorted_bones = sorted(selected_bones, key=lambda b: len(b.parent_recursive), reverse=True)
 
         merged_count = 0
-        for bone in sorted_bones:
-            bone_name = bone.name
-            parent_bone = bone.parent
+        wm = context.window_manager
+        wm.progress_begin(0, len(sorted_bones))
+        try:
+            step = max(1, len(sorted_bones) // 20)
+            for pair_index, bone in enumerate(sorted_bones):
+                bone_name = bone.name
+                parent_bone = bone.parent
 
-            if not parent_bone:
-                self.report({'WARNING'}, f"骨骼 {bone_name} 没有父级，跳过")
-                continue
+                if not parent_bone:
+                    self.report({'WARNING'}, f"骨骼 {bone_name} 没有父级，跳过")
+                    continue
 
-            parent_name = parent_bone.name
+                parent_name = parent_bone.name
 
-            if bone_name not in source_mesh.vertex_groups:
-                source_mesh.vertex_groups.new(name=bone_name)
-            if parent_name not in source_mesh.vertex_groups:
-                source_mesh.vertex_groups.new(name=parent_name)
+                if bone_name not in source_mesh.vertex_groups:
+                    source_mesh.vertex_groups.new(name=bone_name)
+                if parent_name not in source_mesh.vertex_groups:
+                    source_mesh.vertex_groups.new(name=parent_name)
 
-            merge_vertex_groups(source_mesh, bone_name, parent_name)
+                merge_vertex_groups(source_mesh, bone_name, parent_name)
 
-            if bone_name in source_mesh.vertex_groups:
-                source_mesh.vertex_groups.remove(source_mesh.vertex_groups[bone_name])
+                if bone_name in source_mesh.vertex_groups:
+                    source_mesh.vertex_groups.remove(source_mesh.vertex_groups[bone_name])
 
-            merged_count += 1
+                merged_count += 1
+                if pair_index % step == 0:
+                    wm.progress_update(pair_index)
+        finally:
+            wm.progress_end()
 
         self.report({'INFO'}, f"已合并 {merged_count} 个顶点组到父级")
         return {'FINISHED'}
@@ -498,20 +523,28 @@ class VG_OT_merge_to_active(bpy.types.Operator):
         sorted_bones = sorted(bones_to_merge, key=lambda b: len(b.parent_recursive), reverse=True)
 
         merged_count = 0
-        for bone in sorted_bones:
-            bone_name = bone.name
+        wm = context.window_manager
+        wm.progress_begin(0, len(sorted_bones))
+        try:
+            step = max(1, len(sorted_bones) // 20)
+            for pair_index, bone in enumerate(sorted_bones):
+                bone_name = bone.name
 
-            if bone_name not in source_mesh.vertex_groups:
-                source_mesh.vertex_groups.new(name=bone_name)
-            if active_bone_name not in source_mesh.vertex_groups:
-                source_mesh.vertex_groups.new(name=active_bone_name)
+                if bone_name not in source_mesh.vertex_groups:
+                    source_mesh.vertex_groups.new(name=bone_name)
+                if active_bone_name not in source_mesh.vertex_groups:
+                    source_mesh.vertex_groups.new(name=active_bone_name)
 
-            merge_vertex_groups(source_mesh, bone_name, active_bone_name)
+                merge_vertex_groups(source_mesh, bone_name, active_bone_name)
 
-            if bone_name in source_mesh.vertex_groups:
-                source_mesh.vertex_groups.remove(source_mesh.vertex_groups[bone_name])
+                if bone_name in source_mesh.vertex_groups:
+                    source_mesh.vertex_groups.remove(source_mesh.vertex_groups[bone_name])
 
-            merged_count += 1
+                merged_count += 1
+                if pair_index % step == 0:
+                    wm.progress_update(pair_index)
+        finally:
+            wm.progress_end()
 
         self.report({'INFO'}, f"已合并 {merged_count} 个顶点组到活动骨骼")
         return {'FINISHED'}
@@ -553,6 +586,114 @@ class VG_OT_delete_corresponding(bpy.types.Operator):
 
 ########################## Divider ##########################
 
+# CSV 文件选择对话框的预览缓存（三个CSV骨骼Operator的draw共用）
+_CSV_PREVIEW_MAX_ROWS = 5      # 预览行数：表头行 + 最多4行数据
+_CSV_PREVIEW_MAX_COLUMNS = 8   # 预览最多显示的列数
+_CSV_CELL_MAX_CHARS = 12       # 预览单元格最大字符数
+
+_csv_preview_cache = {
+    "path": None,    # 上次读取的文件路径
+    "mtime": None,   # 上次读取时的文件修改时间
+    "columns": 0,    # 全表最大列数
+    "width": [],     # 预览各行宽度
+    "rows": [],      # 预览行（表头行 + 最多4行数据）
+    "error": None,   # 读取失败原因
+}
+
+
+def _refresh_csv_preview(filepath):
+    """按 filepath+mtime 判断是否需要重读CSV，刷新模块级预览缓存。"""
+    try:
+        mtime = os.stat(filepath).st_mtime if filepath else None
+    except OSError:
+        mtime = None
+
+    if (_csv_preview_cache["path"] == filepath
+            and _csv_preview_cache["mtime"] == mtime):
+        return
+
+    csv_data, err = _read_csv_file(filepath)
+    _csv_preview_cache["path"] = filepath
+    _csv_preview_cache["mtime"] = mtime
+    _csv_preview_cache["width"] = []
+    _csv_preview_cache["rows"] = []
+    _csv_preview_cache["columns"] = 0
+    if err or not csv_data:
+        _csv_preview_cache["error"] = err or "CSV文件内容为空"
+        return
+
+    _csv_preview_cache["error"] = None
+    _csv_preview_cache["columns"] = max(len(row) for row in csv_data)
+    _csv_preview_cache["width"] = [len(row) for row in csv_data[:_CSV_PREVIEW_MAX_ROWS]]
+    _csv_preview_cache["rows"] = [list(row) for row in csv_data[:_CSV_PREVIEW_MAX_ROWS]]
+
+
+def _truncate_csv_cell(text):
+    """预览单元格文本截断，避免拉宽对话框侧栏。"""
+    return text if len(text) <= _CSV_CELL_MAX_CHARS else text[:_CSV_CELL_MAX_CHARS] + "…"
+
+
+def _col_index(value):
+    """界面上的1基列号 -> 表内0基索引；小于1时按第1列处理。"""
+    return max(0, int(value) - 1)
+
+
+def _draw_csv_import_ui(layout, operator, role_props):
+    """在文件选择对话框侧栏绘制CSV预览（选中列高亮+角色色标）、跳过首行开关与列号输入。
+
+    role_props: (IntProperty属性名, 预览标记, 角色名, 色标图标名) 元组的元组；列号均为1基。
+    """
+    _refresh_csv_preview(operator.filepath)
+    cache = _csv_preview_cache
+
+    # 计算选中列(0基) -> [(标记, 图标), ...]（同一列可被多个角色选中；<=0 视为关闭）
+    col_tags = {}
+    for prop_name, tag, _role, icon in role_props:
+        value = int(getattr(operator, prop_name, 1))
+        if value <= 0:
+            continue
+        col_tags.setdefault(value - 1, []).append((tag, icon))
+
+    box = layout.box()
+    box.label(text="CSV 预览", icon='TEXT')
+
+    if cache["error"]:
+        err_box = box.box()
+        err_box.label(text="读取失败：", icon='ERROR')
+        err_box.label(text=cache["error"], icon='BLANK1')
+    elif not cache["rows"]:
+        box.label(text="（无内容）", icon='BLANK1')
+
+    for row in cache["rows"]:
+        row_layout = box.row(align=True)
+        cells = row[:_CSV_PREVIEW_MAX_COLUMNS]
+        if not cells:
+            row_layout.label(text="（空行）", icon='BLANK1')
+            continue
+        for col_idx, cell in enumerate(cells):
+            text = _truncate_csv_cell(str(cell))
+            tags = col_tags.get(col_idx)
+            if not tags:
+                row_layout.label(text=text)
+                continue
+            # label() 返回 None，alert 必须设在容器布局上
+            cell_col = row_layout.column(align=True)
+            cell_col.alert = True
+            marks = "".join(tag for tag, _icon in tags)
+            cell_col.label(text=f"{text}〔{marks}〕", icon=tags[0][1])
+
+    columns = cache["columns"]
+    if columns > _CSV_PREVIEW_MAX_COLUMNS:
+        box.label(text=f"+{columns - _CSV_PREVIEW_MAX_COLUMNS} 列", icon='INFO')
+
+    box.prop(operator, "skip_first_row")
+    box.label(text="列号从 1 开始；填 -1 表示关闭该列", icon='INFO')
+    for prop_name, tag, role, icon in role_props:
+        row = box.row(align=True)
+        row.label(text=f"〔{tag}〕{role}", icon=icon)
+        row.prop(operator, prop_name, text="")
+
+
 class O_BoneSimpleMapping(bpy.types.Operator, ImportHelper):
     bl_idname = "xqfa.simple_mapping"
     bl_label = "简化骨骼"
@@ -568,9 +709,45 @@ class O_BoneSimpleMapping(bpy.types.Operator, ImportHelper):
         default="*.csv",
         options={'HIDDEN'},
     )
+    skip_first_row: bpy.props.BoolProperty(
+        name="跳过首行",
+        description="首行是表头/说明行时勾选，不参与数据处理",
+        default=True,
+    )
+    col_main: bpy.props.IntProperty(
+        name="主骨骼列",
+        description="主要骨骼所在的列号（从1开始）",
+        default=1,
+        min=1,
+    )
+    col_save: bpy.props.IntProperty(
+        name="保留骨列",
+        description="可以后续调整物理的骨骼所在的列号（从1开始）",
+        default=2,
+        min=1,
+    )
+    col_active: bpy.props.IntProperty(
+        name="指定骨列",
+        description="合并目标的指定骨骼所在的列号（从1开始）\n设为 -1 关闭指定合并",
+        default=-1,
+        min=-1,
+    )
+    col_to_active: bpy.props.IntProperty(
+        name="合并到指定列",
+        description="会被合并至指定骨骼的骨骼所在的列号（从1开始）\n设为 -1 关闭指定合并",
+        default=-1,
+        min=-1,
+    )
+
+    def draw(self, context):
+        _draw_csv_import_ui(self.layout, self, (
+            ("col_main", "主", "主骨骼", 'COLLECTION_COLOR_01'),
+            ("col_save", "保", "保留骨", 'COLLECTION_COLOR_04'),
+            ("col_active", "指", "指定骨", 'COLLECTION_COLOR_06'),
+            ("col_to_active", "合", "合并到指定", 'COLLECTION_COLOR_05'),
+        ))
 
     def execute(self, context):
-        scene = context.scene
         target_obj = context.active_object
         if not target_obj or target_obj.type != 'ARMATURE':
             self.report({'ERROR'}, "请先选中一个骨架对象")
@@ -581,34 +758,39 @@ class O_BoneSimpleMapping(bpy.types.Operator, ImportHelper):
             self.report({'ERROR'}, err)
             return {'CANCELLED'}
 
-        # 2. 提取配置
-        cols = {
-            'main': scene.simple_main_column,
-            'save': scene.simple_save_column,
-            'active': scene.simple_active_column,
-            'to_active': scene.simple_toactive_column
-        }
-        
+        # 2. 提取配置（列号为1基；指定/合并到指定 <=0 表示关闭该步骤）
+        main_col = _col_index(self.col_main)
+        save_col = _col_index(self.col_save)
+        active_col = _col_index(self.col_active) if self.col_active > 0 else None
+        to_active_col = _col_index(self.col_to_active) if self.col_to_active > 0 else None
+        merge_enabled = active_col is not None and to_active_col is not None
+        need_col = max([main_col, save_col] + [c for c in (active_col, to_active_col) if c is not None])
+
         bone_main = set()
         bone_save = set()
         bone_mapping = {}
+        skipped_rows = 0
 
-        # 3. 单次遍历解析 CSV 数据
-        for row in csv_data[1:]:
+        # 3. 单次遍历解析 CSV 数据（无表头时全部行都参与）
+        for row in (csv_data[1:] if self.skip_first_row else csv_data):
             row_len = len(row)
-            
-            for key, attr in [('main', bone_main), ('save', bone_save)]:
-                idx = cols[key]
-                if row_len > idx:
-                    val = str(row[idx]).strip()
-                    if val and val != "None":
-                        attr.add(val)
+            if row_len <= need_col:
+                skipped_rows += 1
+                continue
 
-            m_idx, t_idx = cols['active'], cols['to_active']
-            if row_len > max(m_idx, t_idx):
-                key_bone, val_bone = str(row[t_idx]).strip(), str(row[m_idx]).strip()
+            for idx, attr in ((main_col, bone_main), (save_col, bone_save)):
+                val = str(row[idx]).strip()
+                if val and val != "None":
+                    attr.add(val)
+
+            if merge_enabled:
+                key_bone, val_bone = str(row[to_active_col]).strip(), str(row[active_col]).strip()
                 if all([key_bone, val_bone, key_bone != "None", val_bone != "None"]):
                     bone_mapping[key_bone] = val_bone
+
+        if not bone_main and not bone_save and not bone_mapping:
+            self.report({'ERROR'}, "CSV中没有有效的骨骼映射数据")
+            return {'CANCELLED'}
 
         # 4. 分配集合与颜色（预过滤不存在的骨骼名）
         pose_bone_names = set(target_obj.pose.bones.keys())
@@ -660,29 +842,38 @@ class O_BoneSimpleMapping(bpy.types.Operator, ImportHelper):
         if all_merge_pairs:
             bpy.ops.object.mode_set(mode='EDIT')
             edit_bones = target_obj.data.edit_bones
-            
-            for bone_name, target_name in all_merge_pairs:
-                edit_bone = edit_bones.get(bone_name)
-                if not edit_bone:
-                    continue
-                
-                # 将子骨骼的父级重指向目标骨骼
-                target_eb = edit_bones.get(target_name)
-                if target_eb:
-                    for child in list(edit_bone.children):
-                        child.parent = target_eb
-                
-                # 处理顶点组
-                for obj in armature_objs:
-                    if bone_name not in obj.vertex_groups:
-                        obj.vertex_groups.new(name=bone_name)
-                    if target_name not in obj.vertex_groups:
-                        obj.vertex_groups.new(name=target_name)
-                    merge_vertex_groups(obj, bone_name, target_name)
-                    if bone_name in obj.vertex_groups:
-                        obj.vertex_groups.remove(obj.vertex_groups[bone_name])
-                
-                bones_to_delete.add(bone_name)
+
+            # 遍历骨骼做合并/重定向（带进度反馈）
+            wm = context.window_manager
+            wm.progress_begin(0, len(all_merge_pairs))
+            try:
+                step = max(1, len(all_merge_pairs) // 20)
+                for pair_index, (bone_name, target_name) in enumerate(all_merge_pairs):
+                    edit_bone = edit_bones.get(bone_name)
+                    if not edit_bone:
+                        continue
+
+                    # 将子骨骼的父级重指向目标骨骼
+                    target_eb = edit_bones.get(target_name)
+                    if target_eb:
+                        for child in list(edit_bone.children):
+                            child.parent = target_eb
+
+                    # 处理顶点组
+                    for obj in armature_objs:
+                        if bone_name not in obj.vertex_groups:
+                            obj.vertex_groups.new(name=bone_name)
+                        if target_name not in obj.vertex_groups:
+                            obj.vertex_groups.new(name=target_name)
+                        merge_vertex_groups(obj, bone_name, target_name)
+                        if bone_name in obj.vertex_groups:
+                            obj.vertex_groups.remove(obj.vertex_groups[bone_name])
+
+                    bones_to_delete.add(bone_name)
+                    if pair_index % step == 0:
+                        wm.progress_update(pair_index)
+            finally:
+                wm.progress_end()
             
             # 批量删除骨骼
             for b_name in bones_to_delete:
@@ -697,6 +888,8 @@ class O_BoneSimpleMapping(bpy.types.Operator, ImportHelper):
         bpy.ops.pose.constraints_clear()
         
         self.report({'INFO'}, "简化骨骼操作完成")
+        if skipped_rows:
+            self.report({'WARNING'}, f"有 {skipped_rows} 行列宽不足已跳过")
         return {'FINISHED'}
 
 
@@ -715,6 +908,29 @@ class O_BoneRenameMapping(bpy.types.Operator, ImportHelper):
         default="*.csv",
         options={'HIDDEN'},
     )
+    skip_first_row: bpy.props.BoolProperty(
+        name="跳过首行",
+        description="首行是表头/说明行时勾选，不参与数据处理",
+        default=True,
+    )
+    col_src: bpy.props.IntProperty(
+        name="源名称列",
+        description="重命名前的骨骼名称所在的列号（从1开始）",
+        default=1,
+        min=1,
+    )
+    col_dst: bpy.props.IntProperty(
+        name="目标名称列",
+        description="重命名后的骨骼名称所在的列号（从1开始）",
+        default=2,
+        min=1,
+    )
+
+    def draw(self, context):
+        _draw_csv_import_ui(self.layout, self, (
+            ("col_src", "源", "源名称", 'COLLECTION_COLOR_03'),
+            ("col_dst", "目", "目标名称", 'COLLECTION_COLOR_07'),
+        ))
 
     def execute(self, context):
         TargetArmature = context.active_object
@@ -726,17 +942,24 @@ class O_BoneRenameMapping(bpy.types.Operator, ImportHelper):
         if err:
             self.report({'ERROR'}, err)
             return {'CANCELLED'}
-        current_skel_column = context.scene.current_skel_column
-        change_skel_column = context.scene.change_skel_column
+        current_skel_column = _col_index(self.col_src)
+        change_skel_column = _col_index(self.col_dst)
+        need_col = max(current_skel_column, change_skel_column)
         bone_mapping = {}
-        for row in csv_data[1:]:
-            if len(row) <= max(current_skel_column, change_skel_column):
+        skipped_rows = 0
+        for row in (csv_data[1:] if self.skip_first_row else csv_data):
+            if len(row) <= need_col:
+                skipped_rows += 1
                 continue
             key = str(row[current_skel_column]).strip()
             value = str(row[change_skel_column]).strip()
             if not key or not value or key == "None" or value == "None":
                 continue
             bone_mapping[key] = value
+
+        if not bone_mapping:
+            self.report({'ERROR'}, "CSV中没有有效的重命名映射")
+            return {'CANCELLED'}
 
         bpy.ops.object.mode_set(mode='OBJECT')
         bpy.context.view_layer.objects.active = TargetArmature
@@ -762,6 +985,8 @@ class O_BoneRenameMapping(bpy.types.Operator, ImportHelper):
                 p.similarity = ""
 
         self.report({'INFO'}, f"已重命名 {rename_count} 个骨骼")
+        if skipped_rows:
+            self.report({'WARNING'}, f"有 {skipped_rows} 行列宽不足已跳过")
         return {'FINISHED'}
 
 
@@ -779,32 +1004,60 @@ class O_BoneCSVSelect(bpy.types.Operator, ImportHelper):
         default="*.csv",
         options={'HIDDEN'},
     )
+    skip_first_row: bpy.props.BoolProperty(
+        name="跳过首行",
+        description="首行是表头/说明行时勾选，不参与数据处理",
+        default=True,
+    )
+    col_bone: bpy.props.IntProperty(
+        name="骨骼名列",
+        description="包含要选择的骨骼名称的列号（从1开始）",
+        default=1,
+        min=1,
+    )
+
+    def draw(self, context):
+        _draw_csv_import_ui(self.layout, self, (("col_bone", "选", "骨骼名", 'COLLECTION_COLOR_02'),))
 
     def execute(self, context):
-        scene = context.scene
         target_obj = context.active_object
         if not target_obj or target_obj.type != 'ARMATURE':
             self.report({'ERROR'}, "请先选中一个骨架对象")
             return {'CANCELLED'}
         if target_obj.mode != 'POSE':
-            self.report({'ERROR'}, "请切换到姿态模式")
-            return {'CANCELLED'}
+            # 活动骨架已确认，自动进入姿态模式
+            try:
+                if target_obj.mode != 'OBJECT':
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                context.view_layer.objects.active = target_obj
+                if not target_obj.select_get():
+                    target_obj.select_set(True)
+                bpy.ops.object.mode_set(mode='POSE')
+            except RuntimeError as ex:
+                self.report({'ERROR'}, f"无法进入姿态模式：{ex}")
+                return {'CANCELLED'}
 
         csv_data, err = _read_csv_file(self.filepath)
         if err:
             self.report({'ERROR'}, err)
             return {'CANCELLED'}
 
-        bone_sel_col = scene.bone_sel_col
+        bone_sel_col = _col_index(self.col_bone)
         bone_sel = []
+        skipped_rows = 0
 
-        for row in csv_data[1:]:
+        for row in (csv_data[1:] if self.skip_first_row else csv_data):
             if len(row) <= bone_sel_col:
+                skipped_rows += 1
                 continue
             value = str(row[bone_sel_col]).strip()
             if not value or value == "None":
                 continue
             bone_sel.append(value)
+
+        if not bone_sel:
+            self.report({'ERROR'}, "CSV中没有有效的骨骼名称")
+            return {'CANCELLED'}
 
         # 选择骨骼
         bpy.ops.pose.select_all(action='DESELECT')
@@ -815,6 +1068,8 @@ class O_BoneCSVSelect(bpy.types.Operator, ImportHelper):
                 selected_count += 1
 
         self.report({'INFO'}, f"已选择 {selected_count}/{len(bone_sel)} 个骨骼")
+        if skipped_rows:
+            self.report({'WARNING'}, f"有 {skipped_rows} 行列宽不足已跳过")
         return {'FINISHED'}
 
 
@@ -943,11 +1198,26 @@ class O_AddArmatureModifier(bpy.types.Operator):
 
 def auto_set_vg_armature_handler(scene, depsgraph):
     """进入姿态模式时自动设置 vg_source_armature 为活动骨架"""
-    if scene.vg_source_armature is None:
-        for obj in scene.objects:
-            if obj.type == 'ARMATURE' and obj.mode == 'POSE':
-                scene.vg_source_armature = obj
-                break
+    if scene.vg_source_armature is not None:
+        return
+
+    # 早退：本次 depsgraph 更新全部是无关物体（非骨架）的纯几何更新时，
+    # 跳过全场景扫描，避免每次场景更新都做重活
+    # 注：DepsgraphUpdate 只有 id / is_updated_geometry 等属性，没有 object
+    def _skippable(upd):
+        uid = upd.id
+        return (isinstance(uid, bpy.types.Object)
+                and uid.type != 'ARMATURE'
+                and bool(getattr(upd, "is_updated_geometry", False)))
+
+    updates = getattr(depsgraph, 'updates', None)
+    if updates and all(_skippable(upd) for upd in updates):
+        return
+
+    for obj in scene.objects:
+        if obj.type == 'ARMATURE' and obj.mode == 'POSE':
+            scene.vg_source_armature = obj
+            break
 
 
 class P_VertexGroups(bpy.types.Panel):
@@ -996,22 +1266,9 @@ class P_VertexGroups(bpy.types.Panel):
         
         box.operator(O_BonePosePrint.bl_idname, text=O_BonePosePrint.bl_label, icon='COPYDOWN')
 
-        row = box.row(align=True)
-        row.prop(context.scene, "bone_sel_col")
-        row.operator(O_BoneCSVSelect.bl_idname, text=O_BoneCSVSelect.bl_label, icon="PLAY")
         col = box.column(align=True)
-        row = col.row(align=True)
-        row.prop(context.scene, "simple_main_column")
-        row.prop(context.scene, "simple_save_column")
-        row = col.row(align=True)
-        row.prop(context.scene, "simple_active_column")
-        row.prop(context.scene, "simple_toactive_column")
+        col.operator(O_BoneCSVSelect.bl_idname, text=O_BoneCSVSelect.bl_label, icon="PLAY")
         col.operator(O_BoneSimpleMapping.bl_idname, icon="PLAY")
-
-        col = box.column(align=True)
-        row = col.row(align=True)
-        row.prop(context.scene, "current_skel_column")
-        row.prop(context.scene, "change_skel_column")
         col.operator(O_BoneRenameMapping.bl_idname, icon="PLAY")
 
 
@@ -1042,51 +1299,9 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
 
-    bpy.types.Scene.vg_source_mesh = bpy.props.PointerProperty(type=bpy.types.Object, poll=ObjType.is_mesh)
-    bpy.types.Scene.vg_source_armature = bpy.props.PointerProperty(type=bpy.types.Object, poll=ObjType.is_armature)
-    bpy.types.Scene.add_armature_object = bpy.props.PointerProperty(type=bpy.types.Object, poll=ObjType.is_armature)
-
-    bpy.types.Scene.simple_main_column = bpy.props.IntProperty(
-        name="主骨骼",
-        description="主要骨骼的列索引",
-        default=1,
-        min=0,
-    )
-    bpy.types.Scene.simple_save_column = bpy.props.IntProperty(
-        name="保留骨",
-        description="可以后续调整物理的骨骼列索引",
-        default=2,
-        min=0,
-    )
-    bpy.types.Scene.simple_active_column = bpy.props.IntProperty(
-        name="指定骨",
-        description="",
-        default=3,
-        min=0,
-    )
-    bpy.types.Scene.simple_toactive_column = bpy.props.IntProperty(
-        name="合并到指定",
-        description="会被合并至指定的骨骼",
-        default=4,
-        min=0,
-    )
-    bpy.types.Scene.current_skel_column = bpy.props.IntProperty(
-        name="源名称",
-        description="源名称改为目标名称\n0是第1列",
-        default=1,
-        min=0,
-    )
-    bpy.types.Scene.change_skel_column = bpy.props.IntProperty(
-        name="目标名称",
-        description="源名称改为目标名称\n0是第1列",
-        default=0,
-        min=0,
-    )
-    bpy.types.Scene.bone_sel_col = bpy.props.IntProperty(
-        name="索引",
-        default=0,
-        min=0,
-    )
+    bpy.types.Scene.vg_source_mesh = bpy.props.PointerProperty(type=bpy.types.Object, poll=has_mesh_poll)
+    bpy.types.Scene.vg_source_armature = bpy.props.PointerProperty(type=bpy.types.Object, poll=has_armature_poll)
+    bpy.types.Scene.add_armature_object = bpy.props.PointerProperty(type=bpy.types.Object, poll=has_armature_poll)
 
     bpy.app.handlers.depsgraph_update_post.append(auto_set_vg_armature_handler)
 
@@ -1100,11 +1315,3 @@ def unregister():
     del bpy.types.Scene.vg_source_mesh
     del bpy.types.Scene.vg_source_armature
     del bpy.types.Scene.add_armature_object
-
-    del bpy.types.Scene.simple_main_column
-    del bpy.types.Scene.simple_save_column
-    del bpy.types.Scene.simple_toactive_column
-    del bpy.types.Scene.simple_active_column
-    del bpy.types.Scene.current_skel_column
-    del bpy.types.Scene.change_skel_column
-    del bpy.types.Scene.bone_sel_col

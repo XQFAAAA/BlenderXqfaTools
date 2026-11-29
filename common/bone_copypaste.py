@@ -8,7 +8,7 @@ class BoneTransformCopyPasteBase(bpy.types.Operator):
 
     子类必须覆盖：
       clipboard               模块级剪贴板 dict
-      data_type_items         数据类型 EnumProperty items 列表
+      data_type               数据类型 EnumProperty（子类各自用静态 items 定义）
       labels                  数据类型 -> 中文名（用于 report）
       poll_context(cls, ctx)  poll 实现
       get_active_bone(ctx)    活动骨骼
@@ -19,13 +19,8 @@ class BoneTransformCopyPasteBase(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     clipboard = None
-    data_type_items = None
     labels = None
 
-    data_type: bpy.props.EnumProperty(
-        name="数据类型",
-        items=lambda self, context: type(self).data_type_items,
-    )
     action: bpy.props.EnumProperty(
         name="操作",
         items=[

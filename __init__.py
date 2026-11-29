@@ -3,10 +3,10 @@ import bpy
 bl_info = {
     "name" : "XqfaTools",
     "author" : "xqfa",
-    "description" : "",
+    "description" : "角色骨骼/属性/材质批量操作工具集（WWMI mod 工作流）",
     "blender" : (4, 5, 0),
     "version" : (2, 0, 0),
-    "location" : "",
+    "location" : "3D视图侧栏 > XQFA / 节点编辑器侧栏",
     "warning" : "",
     "category" : "Generic"
 }

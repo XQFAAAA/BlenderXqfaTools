@@ -386,7 +386,7 @@ class O_BonePoseMoveToActive(bpy.types.Operator):
     - 通过 `pose_bone.id_data` 获取每个骨骼所属的骨架对象
     - 为每个骨骼使用其所属骨架的正确变换矩阵计算世界坐标
     - 分别处理每个骨架中的骨骼移动操作
-    2. 世界坐标直接移动获得骨骼的世界坐标后，直接使用 `bpy.ops.transform.translate` API 进行移动
+    2. 世界坐标直接移动：获得骨骼的世界坐标后，把轴向过滤后的平移写入骨骼世界矩阵，直接赋值 pose_bone.matrix
     '''
     bl_idname = "xqfa.pose_move_to_active"
     bl_label = "移动:选择-->活动"
@@ -425,83 +425,56 @@ class O_BonePoseMoveToActive(bpy.types.Operator):
         active_bone_matrix_world = active_armature_matrix @ active_pose_bone.matrix
         active_bone_location_world = active_bone_matrix_world.translation
         
-        # 记录当前的活动对象和选择状态
-        original_active_object = context.view_layer.objects.active
-        original_selected_objects = context.selected_objects.copy()
-        
-        moved_count = 0
-        
-        # 遍历所有选中的骨骼
+        # 基于当前状态，为每根骨骼预先计算目标世界矩阵（世界空间轴向过滤平移）
+        targets = []
         for pose_bone in selected_pose_bones:
             if pose_bone == active_pose_bone:
                 continue  # 跳过活动骨骼本身
-            
+
             # 获取当前骨骼所属的骨架对象
             bone_armature_obj = pose_bone.id_data
-            
+
             # 获取当前骨骼的世界坐标位置
             bone_armature_matrix = bone_armature_obj.matrix_world
             bone_matrix_world = bone_armature_matrix @ pose_bone.matrix
             bone_location_world = bone_matrix_world.translation
-            
+
             # 计算需要移动的完整向量（在世界坐标系中）
             move_vector_full_world = active_bone_location_world - bone_location_world
-            
+
             # 根据轴向开关过滤移动向量
             move_vector_filtered_world = Vector((
                 move_vector_full_world.x if move_x else 0.0,
                 move_vector_full_world.y if move_y else 0.0,
                 move_vector_full_world.z if move_z else 0.0
             ))
-            
+
             # 如果过滤后的向量是零向量，则跳过移动
             if move_vector_filtered_world.length_squared < 1e-6:
                 continue
-            
-            # 设置当前骨骼的骨架为活动对象
-            context.view_layer.objects.active = bone_armature_obj
-            
-            # 取消所有骨骼的选择
-            bpy.ops.pose.select_all(action='DESELECT')
-            
-            # 选择当前骨骼
-            _select_pose_bone(pose_bone)
-            
-            # 使用bpy.ops.transform.translate移动骨骼
-            # 设置变换方向为全局坐标系
-            context.scene.tool_settings.transform_pivot_point = 'ACTIVE_ELEMENT'
-            context.scene.tool_settings.use_transform_data_origin = False
-            
-            # 执行移动操作
-            bpy.ops.transform.translate(
-                value=move_vector_filtered_world,
-                orient_type='GLOBAL',
-                orient_matrix=((1, 0, 0), (0, 1, 0), (0, 0, 1)),
-                orient_matrix_type='GLOBAL',
-                constraint_axis=(False, False, False),
-                mirror=False,
-                use_proportional_edit=False
-            )
-            
-            moved_count += 1
-        
-        # 恢复原始的活动对象和选择状态
-        context.view_layer.objects.active = original_active_object
-        for obj in context.selected_objects:
-            obj.select_set(False)
-        for obj in original_selected_objects:
-            obj.select_set(True)
-        
-        # 重新选择原始的姿态骨骼
-        bpy.ops.pose.select_all(action='DESELECT')
-        for pose_bone in selected_pose_bones:
-            _select_pose_bone(pose_bone)
-        _select_pose_bone(active_pose_bone)
-        
+
+            # 世界空间平移：直接加到骨骼世界矩阵的平移分量上
+            new_world_matrix = bone_matrix_world.copy()
+            new_world_matrix.translation += move_vector_filtered_world
+            targets.append((pose_bone, bone_armature_matrix, new_world_matrix))
+
+        # 按父级深度排序后赋值（父级优先），避免父级赋值带动子级破坏已对齐的结果
+        def _parent_depth(pose_bone):
+            depth = 0
+            pb = pose_bone.parent
+            while pb:
+                depth += 1
+                pb = pb.parent
+            return depth
+
+        targets.sort(key=lambda item: _parent_depth(item[0]))
+        for pose_bone, bone_armature_matrix, new_world_matrix in targets:
+            pose_bone.matrix = bone_armature_matrix.inverted() @ new_world_matrix
+
         # 更新场景
         context.view_layer.update()
-        
-        self.report({'INFO'}, f"已移动 {moved_count} 个骨骼到活动骨骼位置（X:{move_x}, Y:{move_y}, Z:{move_z}）")
+
+        self.report({'INFO'}, f"已移动 {len(targets)} 个骨骼到活动骨骼位置（X:{move_x}, Y:{move_y}, Z:{move_z}）")
         return {'FINISHED'}
     
 
@@ -623,7 +596,6 @@ class O_BonePoseXYZRotateToActive(bpy.types.Operator):
             return {'CANCELLED'}
 
         rotate_mode = props.rotate_mode
-        rotate_axis_char = rotate_mode[0]  # 取第一个字符 'X', 'Y', 'Z'
 
          # 根据旋转模式计算投影向量（pivot 为 A 头部）
         if rotate_mode == 'Y_AXIS':
@@ -667,40 +639,18 @@ class O_BonePoseXYZRotateToActive(bpy.types.Operator):
 
         print(f"计算的角度: {math.degrees(angle):.2f}°")
 
-        # 保存当前活动骨架和选择状态
-        original_active = context.view_layer.objects.active
-        original_selected_objects = context.selected_objects.copy()
+        # 直接矩阵赋值实现旋转：绕世界轴 axis_vector、绕 pivot（A 头部）旋转骨骼 A
+        arm_matrix = pose_bone_A.id_data.matrix_world
+        bone_matrix_world = arm_matrix @ pose_bone_A.matrix
 
-        # 设置正确的活动对象和骨骼选择（选中骨骼A自身）
-        bpy.ops.pose.select_all(action='DESELECT')
-        context.view_layer.objects.active = pose_bone_A.id_data
-        pose_bone_A.id_data.data.bones.active = pose_bone_A.bone
-        _select_pose_bone(pose_bone_A)  # Blender 5.2+ 需显式选择
+        rot_matrix = Quaternion(axis_vector, angle).to_matrix().to_4x4()
+        pivot_matrix = Matrix.Translation(loc_head_world)
+        # T(pivot) @ R @ T(-pivot)：pivot 固定，骨骼相对枢轴的偏移先减去、旋转后再还原
+        world_transform = pivot_matrix @ rot_matrix @ pivot_matrix.inverted()
 
-        # 使用bpy.ops.transform.rotate执行旋转
-        bpy.ops.transform.rotate(
-            value=angle,
-            orient_axis=rotate_axis_char,
-            orient_type='GLOBAL',
-            orient_matrix=((1, 0, 0), (0, 1, 0), (0, 0, 1)),
-            orient_matrix_type='GLOBAL',
-            constraint_axis=(rotate_axis_char == 'X', rotate_axis_char == 'Y', rotate_axis_char == 'Z'),
-            mirror=False,
-            use_proportional_edit=False,
-            release_confirm=True,
-        )
+        pose_bone_A.matrix = arm_matrix.inverted() @ (world_transform @ bone_matrix_world)
 
-        # 恢复原始选择状态
-        context.view_layer.objects.active = original_active
-        for obj in context.selected_objects:
-            obj.select_set(False)
-        for obj in original_selected_objects:
-            obj.select_set(True)
-        bpy.ops.pose.select_all(action='DESELECT')
-        _select_pose_bone(pose_bone_B)
-        _select_pose_bone(pose_bone_A)
-        context.view_layer.objects.active = pose_bone_B.id_data
-        pose_bone_B.id_data.data.bones.active = pose_bone_B.bone
+        # 更新场景
         context.view_layer.update()
         self.report({'INFO'}, f"选中骨骼 '{pose_bone_A.name}' 绕世界{axis_name}轴旋转 {math.degrees(angle):.2f}°")
         return {'FINISHED'}
@@ -770,57 +720,34 @@ class O_BonePoseXYZResizeToActive(bpy.types.Operator):
             self.report({'WARNING'}, "X, Y, Z 轴分量至少要选择一个才能缩放")
             return {'CANCELLED'}
 
-        # 6. 保存当前活动骨架和选择状态
-        original_active = context.view_layer.objects.active
-        original_selected_objects = context.selected_objects.copy()
+        # 6. 直接矩阵赋值实现缩放：pivot=A 头部
+        arm_matrix = pose_bone_A.id_data.matrix_world
+        bone_matrix_world = arm_matrix @ pose_bone_A.matrix
 
-        # 7. 设置正确的活动对象和骨骼选择（选中骨骼A自身）
-        bpy.ops.pose.select_all(action='DESELECT')
-        context.view_layer.objects.active = pose_bone_A.id_data
-        pose_bone_A.id_data.data.bones.active = pose_bone_A.bone
-        _select_pose_bone(pose_bone_A)  # Blender 5.2+ 需显式选择
-
-        # 8. 根据选择的坐标系执行缩放操作
+        # 7. 根据选择的坐标系构建世界空间缩放矩阵
         resize_orient = props.resize_orient
 
         if resize_orient == 'GLOBAL':
-            # 全局坐标系缩放
-            constraint_axis = (props.resize_x, props.resize_y, props.resize_z)
-            bpy.ops.transform.resize(
-                value=scale_factors,
-                orient_type='GLOBAL',
-                orient_matrix=((1, 0, 0), (0, 1, 0), (0, 0, 1)),
-                orient_matrix_type='GLOBAL',
-                constraint_axis=constraint_axis,
-                mirror=False,
-                use_proportional_edit=False,
-            )
+            # 全局坐标系缩放：沿世界轴缩放
+            scale_matrix = Matrix.Diagonal(scale_factors).to_4x4()
         else:
-            # 局部坐标系缩放
-            # 获取选中骨骼的局部坐标系矩阵
-            local_matrix = pose_bone_A.matrix.to_3x3()
-            constraint_axis = (props.resize_x, props.resize_y, props.resize_z)
-            bpy.ops.transform.resize(
-                value=scale_factors,
-                orient_type='LOCAL',
-                orient_matrix=local_matrix,
-                orient_matrix_type='LOCAL',
-                constraint_axis=constraint_axis,
-                mirror=False,
-                use_proportional_edit=False,
-            )
+            # 局部坐标系缩放：以骨骼 A 的局部轴（转到世界空间）为缩放轴
+            local_axes = pose_bone_A.matrix.to_3x3()
+            arm_rotation = arm_matrix.to_3x3()
+            axes = Matrix((
+                (arm_rotation @ local_axes.col[0]).normalized(),
+                (arm_rotation @ local_axes.col[1]).normalized(),
+                (arm_rotation @ local_axes.col[2]).normalized(),
+            )).transposed()  # 列为 A 局部轴的世界方向
+            scale_matrix = (axes @ Matrix.Diagonal(scale_factors) @ axes.inverted()).to_4x4()
 
-        # 9. 恢复原始选择状态
-        context.view_layer.objects.active = original_active
-        for obj in context.selected_objects:
-            obj.select_set(False)
-        for obj in original_selected_objects:
-            obj.select_set(True)
-        bpy.ops.pose.select_all(action='DESELECT')
-        _select_pose_bone(pose_bone_B)
-        _select_pose_bone(pose_bone_A)
-        context.view_layer.objects.active = pose_bone_B.id_data
-        pose_bone_B.id_data.data.bones.active = pose_bone_B.bone
+        pivot_matrix = Matrix.Translation(loc_head_world)
+        # T(pivot) @ S @ T(-pivot)：pivot 固定，骨骼相对枢轴的偏移先减去、缩放后再还原
+        world_transform = pivot_matrix @ scale_matrix @ pivot_matrix.inverted()
+
+        pose_bone_A.matrix = arm_matrix.inverted() @ (world_transform @ bone_matrix_world)
+
+        # 8. 更新场景
         context.view_layer.update()
 
         # 报告操作结果
@@ -916,13 +843,16 @@ class O_BonePoseCopyPaste(BoneTransformCopyPasteBase):
     bl_idname = "xqfa.pose_copy_paste"
 
     clipboard = _bone_pose_clipboard
-    data_type_items = [
-        ('POSITION', "位置", ""),
-        ('EULER', "欧拉", ""),
-        ('QUATERNION', "四元数", ""),
-        ('MATRIX', "矩阵", ""),
-        ('MATRIX_BASIS', "姿态变换矩阵", ""),
-    ]
+    data_type: bpy.props.EnumProperty(
+        name="数据类型",
+        items=[
+            ('POSITION', "位置", ""),
+            ('EULER', "欧拉", ""),
+            ('QUATERNION', "四元数", ""),
+            ('MATRIX', "矩阵", ""),
+            ('MATRIX_BASIS', "姿态变换矩阵", ""),
+        ],
+    )
     labels = {
         'POSITION': '位置', 'EULER': '欧拉',
         'QUATERNION': '四元数', 'MATRIX': '矩阵',

@@ -12,6 +12,9 @@ from ..common.bone_copypaste import BoneTransformCopyPasteBase
 
 ########################## Divider ##########################
 
+# 操作骨骼归类的骨架骨骼集合名（模块级常量）
+XQFA_COLLECTION_NAME = "骨骼操作"
+
 # 编辑骨骼变换数据剪贴板（模块级，无需注册）
 # 形如 {'POSITION': Vector, 'EULER': Euler, 'QUATERNION': Quaternion, 'MATRIX': Matrix}
 _bone_edit_clipboard = {}
@@ -270,10 +273,10 @@ class O_BoneMoveTailToChild(bpy.types.Operator):
         # 将成功移动的骨骼添加到骨骼集合中
         all_operated_bones = moved_bones + rotated_bones
         if all_operated_bones:
-            # 创建或获取"骨骼操作"集合（更通用的名称）
-            operated_collection = armature_obj.data.collections.get("骨骼操作")
+            # get-or-create "骨骼操作"骨骼集合，避免集合不存在时报错
+            operated_collection = armature_obj.data.collections.get(XQFA_COLLECTION_NAME)
             if not operated_collection:
-                operated_collection = armature_obj.data.collections.new("骨骼操作")
+                operated_collection = armature_obj.data.collections.new(XQFA_COLLECTION_NAME)
             
             # 将成功操作的骨骼添加到集合并设置颜色
             for bone in all_operated_bones:
@@ -371,12 +374,15 @@ class O_BoneEditCopyPaste(BoneTransformCopyPasteBase):
     bl_idname = "xqfa.edit_copy_paste"
 
     clipboard = _bone_edit_clipboard
-    data_type_items = [
-        ('POSITION', "位置", ""),
-        ('EULER', "欧拉", ""),
-        ('QUATERNION', "四元数", ""),
-        ('MATRIX', "矩阵", ""),
-    ]
+    data_type: bpy.props.EnumProperty(
+        name="数据类型",
+        items=[
+            ('POSITION', "位置", ""),
+            ('EULER', "欧拉", ""),
+            ('QUATERNION', "四元数", ""),
+            ('MATRIX', "矩阵", ""),
+        ],
+    )
     labels = {
         'POSITION': '位置', 'EULER': '欧拉',
         'QUATERNION': '四元数', 'MATRIX': '矩阵',

@@ -1,4 +1,6 @@
 # type: ignore
+import re
+
 import bpy
 
 
@@ -34,6 +36,46 @@ class MaterialSnapshotItem(bpy.types.PropertyGroup):
     materials: bpy.props.CollectionProperty(type=SnapshotMaterialItem)
 
 
+# --- 辅助函数 ---
+
+AUTO_BACKUP_NAME = "恢复前自动备份"
+
+
+def _next_snapshot_name(snapshots):
+    """生成唯一快照名：解析现有"快照_N"格式，取最大数字后缀+1，
+    避免删除中间快照后按数量命名造成重名"""
+    max_num = 0
+    existing_names = set()
+    for s in snapshots:
+        existing_names.add(s.name)
+        m = re.fullmatch(r"快照_(\d+)", s.name)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    candidate = max_num + 1
+    # 防御手动改名的快照占用同名
+    while f"快照_{candidate}" in existing_names:
+        candidate += 1
+    return f"快照_{candidate}"
+
+
+def _capture_material_links(mat, mat_snap):
+    """记录单个材质当前的连接与节点静音状态到快照条目"""
+    for link in mat.node_tree.links:
+        item = mat_snap.links.add()
+        item.from_node = link.from_node.name
+        item.from_socket = link.from_socket.name
+        item.from_socket_index = list(link.from_node.outputs).index(link.from_socket)
+        item.to_node = link.to_node.name
+        item.to_socket = link.to_socket.name
+        item.to_socket_index = list(link.to_node.inputs).index(link.to_socket)
+        item.is_muted = getattr(link, 'is_muted', False)
+
+    for node in mat.node_tree.nodes:
+        n_item = mat_snap.nodes_muted.add()
+        n_item.node_name = node.name
+        n_item.is_muted = node.mute
+
+
 # --- 操作符 ---
 
 class XQFA_OT_take_snapshot(bpy.types.Operator):
@@ -51,9 +93,8 @@ class XQFA_OT_take_snapshot(bpy.types.Operator):
         snapshots = context.scene.material_snapshots
         snap = snapshots.add()
 
-        # 生成快照名称
-        existing = len(snapshots)
-        snap.name = f"快照_{existing}"
+        # 生成快照名称：取现有"快照_N"后缀最大值+1，保证唯一
+        snap.name = _next_snapshot_name(snapshots)
 
         collected_mats = set()
         for obj in selected:
@@ -65,21 +106,7 @@ class XQFA_OT_take_snapshot(bpy.types.Operator):
 
                 mat_snap = snap.materials.add()
                 mat_snap.material_name = mat.name
-
-                for link in mat.node_tree.links:
-                    item = mat_snap.links.add()
-                    item.from_node = link.from_node.name
-                    item.from_socket = link.from_socket.name
-                    item.from_socket_index = list(link.from_node.outputs).index(link.from_socket)
-                    item.to_node = link.to_node.name
-                    item.to_socket = link.to_socket.name
-                    item.to_socket_index = list(link.to_node.inputs).index(link.to_socket)
-                    item.is_muted = getattr(link, 'is_muted', False)
-
-                for node in mat.node_tree.nodes:
-                    n_item = mat_snap.nodes_muted.add()
-                    n_item.node_name = node.name
-                    n_item.is_muted = node.mute
+                _capture_material_links(mat, mat_snap)
 
         if not collected_mats:
             snapshots.remove(len(snapshots) - 1)
@@ -111,6 +138,29 @@ class XQFA_OT_apply_snapshot(bpy.types.Operator):
         snap = snapshots[idx]
         restored = 0
         failed = 0
+        skipped = 0
+
+        # 恢复前自动备份：对将被修改的材质先记录当前状态（替换上一个自动备份），
+        # 这样用户误恢复后可再应用此备份回退。
+        # 应用"恢复前自动备份"本身时不再重新备份，否则会覆盖真正的前置状态。
+        if snap.name != AUTO_BACKUP_NAME:
+            backup = None
+            for s in snapshots:
+                if s.name == AUTO_BACKUP_NAME:
+                    backup = s
+                    break
+            if backup is None:
+                backup = snapshots.add()
+                backup.name = AUTO_BACKUP_NAME
+            else:
+                backup.materials.clear()
+            for mat_snap in snap.materials:
+                mat = bpy.data.materials.get(mat_snap.material_name)
+                if not mat or not mat.use_nodes:
+                    continue
+                b_mat = backup.materials.add()
+                b_mat.material_name = mat.name
+                _capture_material_links(mat, b_mat)
 
         for mat_snap in snap.materials:
             mat = bpy.data.materials.get(mat_snap.material_name)
@@ -130,21 +180,25 @@ class XQFA_OT_apply_snapshot(bpy.types.Operator):
                 from_node = nodes.get(link_item.from_node)
                 to_node = nodes.get(link_item.to_node)
                 if not from_node or not to_node:
+                    skipped += 1
                     continue
 
-                # 优先用名称查找，回退用索引
+                # 优先用名称查找，回退用索引（索引越界或为负则跳过）
                 from_socket = from_node.outputs.get(link_item.from_socket)
-                if not from_socket and link_item.from_socket_index < len(from_node.outputs):
+                if from_socket is None and 0 <= link_item.from_socket_index < len(from_node.outputs):
                     from_socket = from_node.outputs[link_item.from_socket_index]
 
                 to_socket = to_node.inputs.get(link_item.to_socket)
-                if not to_socket and link_item.to_socket_index < len(to_node.inputs):
+                if to_socket is None and 0 <= link_item.to_socket_index < len(to_node.inputs):
                     to_socket = to_node.inputs[link_item.to_socket_index]
 
-                if from_socket and to_socket:
-                    new_link = links.new(from_socket, to_socket)
-                    if hasattr(new_link, 'is_muted'):
-                        new_link.is_muted = link_item.is_muted
+                if from_socket is None or to_socket is None:
+                    skipped += 1
+                    continue
+
+                new_link = links.new(from_socket, to_socket)
+                if hasattr(new_link, 'is_muted'):
+                    new_link.is_muted = link_item.is_muted
 
             # 恢复节点静音状态
             for n_item in mat_snap.nodes_muted:
@@ -154,8 +208,12 @@ class XQFA_OT_apply_snapshot(bpy.types.Operator):
 
             restored += 1
 
-        self.report({'INFO'}, f"已应用快照: {snap.name}，恢复 {restored} 个材质" +
-                    (f"，{failed} 个材质未找到" if failed else ""))
+        msg = (f"已应用快照: {snap.name}，恢复 {restored} 个材质" +
+               (f"，{failed} 个材质未找到" if failed else ""))
+        if skipped:
+            self.report({'WARNING'}, msg + f"，跳过 {skipped} 条无效连接")
+        else:
+            self.report({'INFO'}, msg)
         return {'FINISHED'}
 
 

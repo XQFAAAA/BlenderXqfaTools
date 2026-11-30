@@ -2,6 +2,7 @@
 import bpy
 import numpy as np
 import time
+from mathutils import kdtree
 from typing import Dict, Tuple, Set, List, Optional
 
 
@@ -94,6 +95,40 @@ class DATA_PT_vertex_group_tools(bpy.types.Panel):
         col.operator(O_VertexGroupsSortMatch.bl_idname, text=O_VertexGroupsSortMatch.bl_label, icon="SORTSIZE")
 
         self._draw_mappings(context)
+        self._draw_weight_transfer(context)
+
+    def _draw_weight_transfer(self, context):
+        """集合自动匹配 + Robust Weight Transfer 权重传递"""
+        props = getattr(context.scene, 'xqfa_weight_transfer', None)
+        if props is None:
+            return
+        layout = self.layout
+        layout.separator()
+        box = layout.box()
+        box.label(text="权重传递（Robust）", icon="MOD_VERTEX_WEIGHT")
+        col = box.column(align=True)
+        col.prop(props, "source_collection")
+        col.prop(props, "target_collection")
+
+        if not hasattr(context.scene, "robust_weight_transfer_settings"):
+            col = box.column(align=True)
+            col.label(text="未检测到 Robust Weight Transfer", icon="ERROR")
+            col.label(text="请启用该插件并安装依赖")
+            return
+
+        row = box.row()
+        row.scale_y = 1.4
+        row.operator(
+            XQFA_OT_MatchWeightTransfer.bl_idname,
+            text=XQFA_OT_MatchWeightTransfer.bl_label,
+            icon="MOD_VERTEX_WEIGHT",
+        )
+
+        if props.last_result:
+            result_box = box.box()
+            result_box.label(text="匹配结果", icon="INFO")
+            for line in props.last_result.split("\n")[:24]:
+                result_box.label(text=line)
 
     def _draw_mappings(self, context):
         scene = context.scene
@@ -1016,8 +1051,205 @@ class O_VertexGroupsSortMatch(bpy.types.Operator):
 
 
 
+# ---------------------------------------------------------------------------
+# 集合自动匹配 + Robust Weight Transfer 权重传递
+#
+# 匹配算法：对目标物体的世界空间采样顶点，计算其到每个源物体网格的最近距离
+# （KDTree），以"平均最近距离 / 目标包围盒对角线"作为贴近程度，再乘尺寸差异
+# 惩罚项，分数最小者为最佳匹配：
+#
+#     score = 平均最近距离 / 目标对角线 * (1 + |源对角线 / 目标对角线 - 1|)
+#
+# 纯表面距离可区分位置相近的不同部件；尺寸惩罚项可避免把"贴在目标附近的小
+# 零件"误判为整体部件。
+# ---------------------------------------------------------------------------
+
+_WT_SAMPLE_LIMIT = 1200         # 每个目标物体用于打分的采样顶点上限
+_WT_SOURCE_POINT_LIMIT = 60000  # 源物体建 KDTree 的采样顶点上限
+
+
+class XQFAWeightTransferSettings(bpy.types.PropertyGroup):
+    source_collection: bpy.props.PointerProperty(
+        name="源集合",
+        description="提供权重的物体所在的集合",
+        type=bpy.types.Collection,
+    )
+    target_collection: bpy.props.PointerProperty(
+        name="目标集合",
+        description="接收权重的物体所在的集合，每个物体会自动匹配源集合中最贴近的物体",
+        type=bpy.types.Collection,
+    )
+    last_result: bpy.props.StringProperty(default="")
+
+
+def _wt_world_points(obj, depsgraph, limit):
+    """返回物体在评估后网格上的世界坐标采样点，以及包围盒对角线长度。"""
+    eval_obj = obj.evaluated_get(depsgraph)
+    mesh = eval_obj.data
+    total = len(mesh.vertices)
+    if total == 0:
+        return [], 0.0
+    step = max(1, total // limit)
+    mat = eval_obj.matrix_world
+    points = [mat @ mesh.vertices[i].co for i in range(0, total, step)]
+    diag = max(eval_obj.dimensions.length, 1e-6)
+    return points, diag
+
+
+def _wt_build_kdtree(points):
+    tree = kdtree.KDTree(len(points))
+    for i, co in enumerate(points):
+        tree.insert(co, i)
+    tree.balance()
+    return tree
+
+
+def _wt_closest_score(target_points, target_diag, tree, source_diag):
+    total = 0.0
+    for co in target_points:
+        total += tree.find(co)[2]
+    rel_distance = (total / len(target_points)) / target_diag
+    size_penalty = abs(source_diag / target_diag - 1.0)
+    return rel_distance * (1.0 + size_penalty)
+
+
+def _wt_select_only(context, obj):
+    for other in context.view_layer.objects:
+        if other.select_get():
+            other.select_set(False)
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+
+
+def _wt_source_hint(robust_settings, source):
+    """Robust 默认按变形骨骼组传递，源物体必须有一个有效的骨架修改器。"""
+    if robust_settings.group_selection != 'DEFORM_POSE_BONES':
+        return None
+    armature_mods = [mod for mod in source.modifiers if mod.type == 'ARMATURE']
+    if len(armature_mods) != 1:
+        return "源物体需要且仅需要一个骨架修改器（Robust 默认只传递变形骨骼组）"
+    if not armature_mods[0].object:
+        return "源物体的骨架修改器未指定骨架"
+    return None
+
+
+class XQFA_OT_MatchWeightTransfer(bpy.types.Operator):
+    bl_idname = "xqfa.match_weight_transfer"
+    bl_label = "匹配并传递权重"
+    bl_description = "为每个目标集合物体匹配源集合中最贴近的物体，并使用 Robust Weight Transfer 的默认设置传递权重"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        props = getattr(context.scene, "xqfa_weight_transfer", None)
+        return bool(props and props.source_collection and props.target_collection)
+
+    def execute(self, context):
+        scene = context.scene
+        props = scene.xqfa_weight_transfer
+
+        if props.source_collection == props.target_collection:
+            self.report({'ERROR'}, "源集合与目标集合不能相同")
+            return {'CANCELLED'}
+
+        if not hasattr(scene, "robust_weight_transfer_settings"):
+            self.report({'ERROR'}, "未检测到 Robust Weight Transfer（插件未启用或依赖未安装）")
+            return {'CANCELLED'}
+
+        if context.mode != 'OBJECT':
+            try:
+                bpy.ops.object.mode_set(mode='OBJECT')
+            except RuntimeError:
+                self.report({'ERROR'}, "请先切换到物体模式")
+                return {'CANCELLED'}
+
+        sources = [obj for obj in props.source_collection.all_objects if obj.type == 'MESH']
+        targets = [obj for obj in props.target_collection.all_objects if obj.type == 'MESH']
+        if not sources or not targets:
+            self.report({'ERROR'}, "源集合或目标集合中没有网格物体")
+            return {'CANCELLED'}
+
+        depsgraph = context.evaluated_depsgraph_get()
+        source_entries = []
+        for obj in sources:
+            points, diag = _wt_world_points(obj, depsgraph, _WT_SOURCE_POINT_LIMIT)
+            if points:
+                source_entries.append((obj, _wt_build_kdtree(points), diag))
+        if not source_entries:
+            self.report({'ERROR'}, "源集合中没有可用的网格数据")
+            return {'CANCELLED'}
+
+        robust = scene.robust_weight_transfer_settings
+        # 每次只把当前目标物体作为活动物体传递，其余设置保持 Robust 默认值
+        robust.apply_to_selected = False
+
+        view_layer_objects = context.view_layer.objects
+        result_lines = []
+        ok_count = 0
+        fail_count = 0
+
+        for target in targets:
+            if target.name not in view_layer_objects:
+                fail_count += 1
+                result_lines.append(f"{target.name}  ×  不在当前视图层")
+                continue
+            if target.hide_get():
+                fail_count += 1
+                result_lines.append(f"{target.name}  ×  物体已隐藏")
+                continue
+
+            target_points, target_diag = _wt_world_points(target, depsgraph, _WT_SAMPLE_LIMIT)
+            if not target_points:
+                fail_count += 1
+                result_lines.append(f"{target.name}  ×  没有顶点")
+                continue
+
+            best_obj = None
+            best_score = float("inf")
+            for source_obj, tree, source_diag in source_entries:
+                if source_obj is target:
+                    continue
+                score = _wt_closest_score(target_points, target_diag, tree, source_diag)
+                if score < best_score:
+                    best_obj = source_obj
+                    best_score = score
+            if best_obj is None:
+                fail_count += 1
+                result_lines.append(f"{target.name}  ×  无可匹配的源物体")
+                continue
+
+            hint = _wt_source_hint(robust, best_obj)
+            if hint:
+                fail_count += 1
+                result_lines.append(f"{target.name}  ×  {best_obj.name}：{hint}")
+                continue
+
+            robust.source_object = best_obj
+            _wt_select_only(context, target)
+            try:
+                status = bpy.ops.object.skin_weight_transfer()
+            except RuntimeError as ex:
+                fail_count += 1
+                result_lines.append(f"{target.name}  ×  {best_obj.name}：{ex}")
+                continue
+
+            if 'FINISHED' in status:
+                ok_count += 1
+                result_lines.append(f"{target.name}  ←  {best_obj.name}")
+            else:
+                fail_count += 1
+                result_lines.append(f"{target.name}  ×  {best_obj.name}：传递被取消")
+
+        props.last_result = "\n".join(result_lines)
+        print("[XQFA 权重传递]\n" + props.last_result)
+        self.report({'INFO'}, f"权重传递结束：成功 {ok_count} 个，失败 {fail_count} 个")
+        return {'FINISHED'} if ok_count else {'CANCELLED'}
+
+
 classes = (
     DATA_PT_vertex_group_tools,
+    XQFAWeightTransferSettings,
+    XQFA_OT_MatchWeightTransfer,
     XqfaVertexGroupPairItem,
     XqfaVertexGroupMappingItem,
     VGPairList,
@@ -1035,9 +1267,12 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.xqfa_vertex_group_mappings = bpy.props.CollectionProperty(type=XqfaVertexGroupMappingItem)
+    bpy.types.Scene.xqfa_weight_transfer = bpy.props.PointerProperty(type=XQFAWeightTransferSettings)
 
 def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     if hasattr(bpy.types.Scene, 'xqfa_vertex_group_mappings'):
         del bpy.types.Scene.xqfa_vertex_group_mappings
+    if hasattr(bpy.types.Scene, 'xqfa_weight_transfer'):
+        del bpy.types.Scene.xqfa_weight_transfer

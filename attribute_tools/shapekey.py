@@ -7,7 +7,11 @@ from typing import Dict, Tuple, Set, List, Optional
 from bpy.props import IntProperty, FloatProperty, PointerProperty
 from bpy_extras.io_utils import ImportHelper
 
-from ..common.csv_io import read_csv_file as _read_csv_file
+from ..common.csv_io import (
+    read_csv_file as _read_csv_file,
+    draw_csv_import_ui as _draw_csv_import_ui,
+    col_index as _col_index,
+)
 
 class XQFA_Utils:
     @staticmethod
@@ -85,13 +89,10 @@ class DATA_PT_shape_key_tools(bpy.types.Panel):
         row.operator(XQFA_OT_ApplyAsShapekey.bl_idname, icon="SHAPEKEY_DATA")
 
 
-        box = layout.box()
-        box.operator(O_ShapeKeysCopyNames.bl_idname, text=O_ShapeKeysCopyNames.bl_label, icon="COPYDOWN")
-        col = box.column(align=True)
-        row = col.row(align=True)
-        row.prop(context.scene, "sk_current_column")
-        row.prop(context.scene, "sk_change_column")
-        col.operator(O_ShapeKeysRenameByCSV.bl_idname, icon="PLAY")
+        layout.separator()
+        col = layout.column(align=True)
+        col.operator(O_ShapeKeysCopyNames.bl_idname, text=O_ShapeKeysCopyNames.bl_label, icon="COPYDOWN")
+        col.operator(O_ShapeKeysRenameByCSV.bl_idname, text=O_ShapeKeysRenameByCSV.bl_label, icon="PLAY")
 
 
         self._draw_mappings(context)
@@ -1334,6 +1335,29 @@ class O_ShapeKeysRenameByCSV(bpy.types.Operator, ImportHelper):
         default="*.csv",
         options={'HIDDEN'},
     )
+    skip_first_row: bpy.props.BoolProperty(
+        name="跳过首行",
+        description="首行是表头/说明行时勾选，不参与数据处理",
+        default=True,
+    )
+    col_src: bpy.props.IntProperty(
+        name="源名称列",
+        description="重命名前的形态键名称所在的列号（从1开始）",
+        default=1,
+        min=1,
+    )
+    col_dst: bpy.props.IntProperty(
+        name="目标名称列",
+        description="重命名后的形态键名称所在的列号（从1开始）",
+        default=2,
+        min=1,
+    )
+
+    def draw(self, context):
+        _draw_csv_import_ui(self.layout, self, (
+            ("col_src", "源", "源名称", 'COLLECTION_COLOR_03'),
+            ("col_dst", "目", "目标名称", 'COLLECTION_COLOR_07'),
+        ))
 
     def execute(self, context):
         target_obj = context.active_object
@@ -1348,17 +1372,25 @@ class O_ShapeKeysRenameByCSV(bpy.types.Operator, ImportHelper):
         if err:
             self.report({'ERROR'}, err)
             return {'CANCELLED'}
-        current_column = context.scene.sk_current_column
-        change_column = context.scene.sk_change_column
+
+        src_col = _col_index(self.col_src)
+        dst_col = _col_index(self.col_dst)
+        need_col = max(src_col, dst_col)
         sk_mapping = {}
-        for row in csv_data[1:]:
-            if len(row) <= max(current_column, change_column):
+        skipped_rows = 0
+        for row in (csv_data[1:] if self.skip_first_row else csv_data):
+            if len(row) <= need_col:
+                skipped_rows += 1
                 continue
-            key = str(row[current_column]).strip()
-            value = str(row[change_column]).strip()
+            key = str(row[src_col]).strip()
+            value = str(row[dst_col]).strip()
             if not key or not value or key == "None" or value == "None":
                 continue
             sk_mapping[key] = value
+
+        if not sk_mapping:
+            self.report({'ERROR'}, "CSV中没有有效的重命名映射")
+            return {'CANCELLED'}
 
         key_blocks = target_obj.data.shape_keys.key_blocks
         rename_count = 0
@@ -1382,6 +1414,8 @@ class O_ShapeKeysRenameByCSV(bpy.types.Operator, ImportHelper):
             p.similarity = ""
 
         self.report({'INFO'}, f"已重命名 {rename_count} 个形态键")
+        if skipped_rows:
+            self.report({'WARNING'}, f"有 {skipped_rows} 行列宽不足已跳过")
         return {'FINISHED'}
 
 
@@ -1485,19 +1519,6 @@ def register():
         poll=XQFA_Utils.is_mesh
     )
 
-    bpy.types.Scene.sk_current_column = bpy.props.IntProperty(
-        name="源名称",
-        description="源名称改为目标名称\n0是第1列",
-        default=1,
-        min=0,
-    )
-    bpy.types.Scene.sk_change_column = bpy.props.IntProperty(
-        name="目标名称",
-        description="源名称改为目标名称\n0是第1列",
-        default=0,
-        min=0,
-    )
-
 def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
@@ -1506,6 +1527,3 @@ def unregister():
         del bpy.types.Scene.xqfa_shape_key_mappings
 
     del bpy.types.Scene.sk_source_mesh
-
-    del bpy.types.Scene.sk_current_column
-    del bpy.types.Scene.sk_change_column

@@ -1,204 +1,19 @@
 # type: ignore
-import bpy 
-import os
-import re
+import bpy
+
 from bpy_extras.io_utils import ImportHelper
 from ..common.bone_utils import select_pose_bone as _select_pose_bone
-from ..common.csv_io import read_csv_file as _read_csv_file
+from ..common.csv_io import (
+    read_csv_file as _read_csv_file,
+    draw_csv_import_ui as _draw_csv_import_ui,
+    col_index as _col_index,
+)
 
 ########################## Divider ##########################
-
-def has_mesh_poll(self, object):
-    return object.type == "MESH"
 
 
 def has_armature_poll(self, object):
     return object.type == "ARMATURE"
-
-
-class O_NoVgDelBone(bpy.types.Operator):
-    bl_idname = "xqfa.vertex_groups_no_vg_del_bone"
-    bl_label = "清理骨骼"
-    bl_description = "删除选择的骨骼中无对应顶点组的骨骼"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        if getattr(context.scene, 'vg_source_mesh', None) is None:
-            cls.poll_message_set("请先选择网格源物体")
-            return False
-        if context.mode != 'POSE':
-            cls.poll_message_set("需在姿态模式下使用")
-            return False
-        return True
-
-    def execute(self, context):
-        try:
-            SourceMesh = bpy.data.objects.get(context.scene.vg_source_mesh.name)
-            SourceArmature = bpy.data.objects.get(context.scene.vg_source_armature.name)
-        except Exception:
-            self.report({'ERROR'}, "似乎没有选择对象") 
-            return {'FINISHED'}
-        if not context.selected_pose_bones:
-            self.report({'ERROR'}, "请进入姿态模式选择骨骼") 
-            return {'FINISHED'}
-        if SourceArmature != context.active_object:
-            self.report({'ERROR'}, "选择的骨架与进入姿态模式的骨架不同") 
-            return {'FINISHED'}
-        
-        del_bones = []
-        bpy.ops.object.mode_set(mode='EDIT')
-        for bone in context.selected_bones:
-            for group in SourceMesh.vertex_groups:
-                if bone.name == group.name:
-                    break
-            else:
-                del_bones.append(bone.name)
-        
-        bpy.ops.armature.select_all(action='DESELECT')
-        for bone_name in del_bones:
-            bpy.ops.object.select_pattern(pattern=bone_name)
-        bpy.ops.armature.delete()
-
-        bpy.ops.object.mode_set(mode='POSE')
-        self.report({'INFO'}, f"已删除{len(del_bones)}个无对应顶点组的骨骼！")
-        return {'FINISHED'}
-
-class O_NoBoneDelVg(bpy.types.Operator):
-    bl_idname = "xqfa.vertex_groups_no_bone_del_vg"
-    bl_label = "清理顶点组"
-    bl_description = "删除顶点组中无对应骨骼的顶点组"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return getattr(context.scene, 'vg_source_mesh', None) is not None
-    
-    def execute(self, context):
-        try:
-            SourceMesh = bpy.data.objects.get(context.scene.vg_source_mesh.name)
-            SourceArmature = bpy.data.objects.get(context.scene.vg_source_armature.name)
-        except Exception:
-            self.report({'ERROR'}, "似乎没有选择对象") 
-            return {'FINISHED'}
-        
-        del_groups = []
-        for group in SourceMesh.vertex_groups:
-            for bone in SourceArmature.data.bones:
-                if group.name == bone.name:
-                    break
-            else:
-                del_groups.append(group.name)
-                SourceMesh.vertex_groups.remove(group)
-        
-        self.report({'INFO'}, f"已删除{len(del_groups)}个无对应骨骼的顶点组！")
-        return {'FINISHED'}
-
-########################## Divider ##########################
-
-class O_SelectWeightedBones(bpy.types.Operator):
-    bl_idname = "xqfa.vertex_groups_add_bone_number"
-    bl_label = "选择有权重骨骼"
-    bl_description = "选择绑定到当前网格物体且有权重的骨骼"
-
-    @classmethod
-    def poll(cls, context):
-        return getattr(context.scene, 'vg_source_mesh', None) is not None
-    
-    def execute(self, context):
-        try:
-            SourceMesh = bpy.data.objects.get(context.scene.vg_source_mesh.name)
-            SourceArmature = bpy.data.objects.get(context.scene.vg_source_armature.name)
-        except Exception:
-            self.report({'ERROR'}, "似乎没有选择对象") 
-            return {'FINISHED'}
-        # 创建一个字典来存储顶点组的信息
-        vertex_group_info = {}
-        for group in SourceMesh.vertex_groups:
-            vertex_group_info[group.name] = []
-
-        # 遍历每个顶点（带进度反馈）
-        wm = context.window_manager
-        wm.progress_begin(0, len(SourceMesh.data.vertices))
-        try:
-            for vertex in SourceMesh.data.vertices:
-                for group in vertex.groups: #遍历单个顶点的顶点组
-                    group_index = group.group
-                    group_name = SourceMesh.vertex_groups[group_index].name
-                    weight = group.weight
-
-                    # 将顶点和权重信息添加到字典中
-                    vertex_group_info[group_name].append((vertex.index, weight))
-                if vertex.index % 1024 == 0:
-                    wm.progress_update(vertex.index)
-        finally:
-            wm.progress_end()
-
-        bpy.ops.object.mode_set(mode='OBJECT')
-        bpy.context.view_layer.objects.active = SourceArmature
-        bpy.ops.object.mode_set(mode='EDIT')
-        selected_count = 0
-        for bone in SourceArmature.data.edit_bones:
-            bone.select = False
-            if bone.name in vertex_group_info and vertex_group_info[bone.name]:
-                bone.select = True
-                selected_count += 1
-        bpy.ops.object.mode_set(mode='POSE')
-
-        self.report({'INFO'}, f"已选择 {selected_count} 个有权重骨骼")
-        return {'FINISHED'}
-    
-class O_SelectUnweightedBones(bpy.types.Operator):
-    bl_idname = "xqfa.vertex_groups_remove_bone_number"
-    bl_label = "选择无权重骨骼"
-    bl_description = "选择绑定到当前网格物体且无权重的骨骼"
-
-    @classmethod
-    def poll(cls, context):
-        return getattr(context.scene, 'vg_source_mesh', None) is not None
-    
-    def execute(self, context):
-        try:
-            SourceMesh = bpy.data.objects.get(context.scene.vg_source_mesh.name)
-            SourceArmature = bpy.data.objects.get(context.scene.vg_source_armature.name)
-        except Exception:
-            self.report({'ERROR'}, "似乎没有选择对象") 
-            return {'FINISHED'}
-        # 创建一个字典来存储顶点组的信息
-        vertex_group_info = {}
-        for group in SourceMesh.vertex_groups:
-            vertex_group_info[group.name] = []
-
-        # 遍历每个顶点（带进度反馈）
-        wm = context.window_manager
-        wm.progress_begin(0, len(SourceMesh.data.vertices))
-        try:
-            for vertex in SourceMesh.data.vertices:
-                for group in vertex.groups:
-                    group_index = group.group
-                    group_name = SourceMesh.vertex_groups[group_index].name
-                    weight = group.weight
-                    vertex_group_info[group_name].append((vertex.index, weight))
-                if vertex.index % 1024 == 0:
-                    wm.progress_update(vertex.index)
-        finally:
-            wm.progress_end()
-
-        bpy.ops.object.mode_set(mode='OBJECT')
-        bpy.context.view_layer.objects.active = SourceArmature
-        bpy.ops.object.mode_set(mode='EDIT')
-        selected_count = 0
-        for bone in SourceArmature.data.edit_bones:
-            bone.select = False
-            if bone.name not in vertex_group_info or not vertex_group_info[bone.name]:
-                bone.select = True
-                selected_count += 1
-        bpy.ops.object.mode_set(mode='POSE')
-
-        self.report({'INFO'}, f"已选择 {selected_count} 个无权重骨骼")
-        return {'FINISHED'}
-
-########################## Divider ##########################
 
 
 def get_armature_objects(context, armature):
@@ -237,9 +52,6 @@ def merge_vertex_groups(obj, source_bone, target_bone):
     if not src_verts:
         return
     
-    # 预构建目标顶点组的顶点集合，用于快速判断
-    tgt_vert_set = set(_vg_vert_indices(vg_target, mesh))
-    
     replace_list = []  # (顶点索引, 叠加后权重) — 已在target中
     new_list = []      # (顶点索引, 源权重) — 不在target中
     
@@ -270,6 +82,19 @@ def merge_vertex_groups(obj, source_bone, target_bone):
     # 批量添加新顶点
     for vi, w in new_list:
         vg_target.add([vi], w, 'REPLACE')
+
+def merge_vertex_groups_on_objects(objs, source_bone, target_bone):
+    """把骨架所有绑定物体中 source_bone 顶点组的权重并入 target_bone，并删除源顶点组"""
+    for obj in objs:
+        if source_bone not in obj.vertex_groups:
+            obj.vertex_groups.new(name=source_bone)
+        if target_bone not in obj.vertex_groups:
+            obj.vertex_groups.new(name=target_bone)
+        merge_vertex_groups(obj, source_bone, target_bone)
+        if source_bone in obj.vertex_groups:
+            obj.vertex_groups.remove(obj.vertex_groups[source_bone])
+
+########################## Divider ##########################
 
 class BONE_OT_merge_to_parent(bpy.types.Operator):
     """将选择的骨骼合并到它们的父级骨骼，影响顶点组"""
@@ -321,14 +146,7 @@ class BONE_OT_merge_to_parent(bpy.types.Operator):
                         child.parent = parent_eb
 
                 # 处理顶点组
-                for obj in armature_objs:
-                    if bone_name not in obj.vertex_groups:
-                        obj.vertex_groups.new(name=bone_name)
-                    if parent_name not in obj.vertex_groups:
-                        obj.vertex_groups.new(name=parent_name)
-                    merge_vertex_groups(obj, bone_name, parent_name)
-                    if bone_name in obj.vertex_groups:
-                        obj.vertex_groups.remove(obj.vertex_groups[bone_name])
+                merge_vertex_groups_on_objects(armature_objs, bone_name, parent_name)
 
                 bones_to_remove.append(edit_bone)
                 if pair_index % step == 0:
@@ -398,14 +216,7 @@ class BONE_OT_merge_to_active(bpy.types.Operator):
                         child.parent = active_eb
 
                 # 处理顶点组
-                for obj in armature_objs:
-                    if bone_name not in obj.vertex_groups:
-                        obj.vertex_groups.new(name=bone_name)
-                    if active_bone_name not in obj.vertex_groups:
-                        obj.vertex_groups.new(name=active_bone_name)
-                    merge_vertex_groups(obj, bone_name, active_bone_name)
-                    if bone_name in obj.vertex_groups:
-                        obj.vertex_groups.remove(obj.vertex_groups[bone_name])
+                merge_vertex_groups_on_objects(armature_objs, bone_name, active_bone_name)
 
                 bones_to_remove.append(edit_bone)
                 if pair_index % step == 0:
@@ -437,18 +248,12 @@ class VG_OT_merge_to_parent(bpy.types.Operator):
                 context.selected_pose_bones)
 
     def execute(self, context):
-        try:
-            source_mesh = bpy.data.objects.get(context.scene.vg_source_mesh.name)
-        except Exception:
-            self.report({'ERROR'}, "请先选择网格对象")
+        armature_objs = get_armature_objects(context, context.active_object)
+        if not armature_objs:
+            self.report({'WARNING'}, "骨架没有绑定任何网格物体")
             return {'CANCELLED'}
 
-        if not source_mesh:
-            self.report({'ERROR'}, "请先选择网格对象")
-            return {'CANCELLED'}
-
-        selected_bones = context.selected_pose_bones
-        sorted_bones = sorted(selected_bones, key=lambda b: len(b.parent_recursive), reverse=True)
+        sorted_bones = sorted(context.selected_pose_bones, key=lambda b: len(b.parent_recursive), reverse=True)
 
         merged_count = 0
         wm = context.window_manager
@@ -456,24 +261,12 @@ class VG_OT_merge_to_parent(bpy.types.Operator):
         try:
             step = max(1, len(sorted_bones) // 20)
             for pair_index, bone in enumerate(sorted_bones):
-                bone_name = bone.name
                 parent_bone = bone.parent
-
                 if not parent_bone:
-                    self.report({'WARNING'}, f"骨骼 {bone_name} 没有父级，跳过")
+                    self.report({'WARNING'}, f"骨骼 {bone.name} 没有父级，跳过")
                     continue
 
-                parent_name = parent_bone.name
-
-                if bone_name not in source_mesh.vertex_groups:
-                    source_mesh.vertex_groups.new(name=bone_name)
-                if parent_name not in source_mesh.vertex_groups:
-                    source_mesh.vertex_groups.new(name=parent_name)
-
-                merge_vertex_groups(source_mesh, bone_name, parent_name)
-
-                if bone_name in source_mesh.vertex_groups:
-                    source_mesh.vertex_groups.remove(source_mesh.vertex_groups[bone_name])
+                merge_vertex_groups_on_objects(armature_objs, bone.name, parent_bone.name)
 
                 merged_count += 1
                 if pair_index % step == 0:
@@ -481,7 +274,7 @@ class VG_OT_merge_to_parent(bpy.types.Operator):
         finally:
             wm.progress_end()
 
-        self.report({'INFO'}, f"已合并 {merged_count} 个顶点组到父级")
+        self.report({'INFO'}, f"已在 {len(armature_objs)} 个绑定物体中合并 {merged_count} 个顶点组到父级")
         return {'FINISHED'}
 
 
@@ -501,14 +294,9 @@ class VG_OT_merge_to_active(bpy.types.Operator):
                 len(context.selected_pose_bones) > 1)
 
     def execute(self, context):
-        try:
-            source_mesh = bpy.data.objects.get(context.scene.vg_source_mesh.name)
-        except Exception:
-            self.report({'ERROR'}, "请先选择网格对象")
-            return {'CANCELLED'}
-
-        if not source_mesh:
-            self.report({'ERROR'}, "请先选择网格对象")
+        armature_objs = get_armature_objects(context, context.active_object)
+        if not armature_objs:
+            self.report({'WARNING'}, "骨架没有绑定任何网格物体")
             return {'CANCELLED'}
 
         selected_bones = context.selected_pose_bones
@@ -528,17 +316,7 @@ class VG_OT_merge_to_active(bpy.types.Operator):
         try:
             step = max(1, len(sorted_bones) // 20)
             for pair_index, bone in enumerate(sorted_bones):
-                bone_name = bone.name
-
-                if bone_name not in source_mesh.vertex_groups:
-                    source_mesh.vertex_groups.new(name=bone_name)
-                if active_bone_name not in source_mesh.vertex_groups:
-                    source_mesh.vertex_groups.new(name=active_bone_name)
-
-                merge_vertex_groups(source_mesh, bone_name, active_bone_name)
-
-                if bone_name in source_mesh.vertex_groups:
-                    source_mesh.vertex_groups.remove(source_mesh.vertex_groups[bone_name])
+                merge_vertex_groups_on_objects(armature_objs, bone.name, active_bone_name)
 
                 merged_count += 1
                 if pair_index % step == 0:
@@ -546,153 +324,97 @@ class VG_OT_merge_to_active(bpy.types.Operator):
         finally:
             wm.progress_end()
 
-        self.report({'INFO'}, f"已合并 {merged_count} 个顶点组到活动骨骼")
-        return {'FINISHED'}
-
-
-class VG_OT_delete_corresponding(bpy.types.Operator):
-    """删除选中骨骼对应的顶点组（不删除骨骼）"""
-    bl_idname = "xqfa.vg_delete_corresponding"
-    bl_label = "删除对应顶点组"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return (context.mode == 'POSE' and
-                context.active_object and
-                context.active_object.type == 'ARMATURE' and
-                context.selected_pose_bones)
-
-    def execute(self, context):
-        try:
-            source_mesh = bpy.data.objects.get(context.scene.vg_source_mesh.name)
-        except Exception:
-            self.report({'ERROR'}, "请先选择网格对象")
-            return {'CANCELLED'}
-
-        if not source_mesh:
-            self.report({'ERROR'}, "请先选择网格对象")
-            return {'CANCELLED'}
-
-        deleted_count = 0
-        for bone in context.selected_pose_bones:
-            if bone.name in source_mesh.vertex_groups:
-                source_mesh.vertex_groups.remove(source_mesh.vertex_groups[bone.name])
-                deleted_count += 1
-
-        self.report({'INFO'}, f"已删除 {deleted_count} 个对应顶点组")
+        self.report({'INFO'}, f"已在 {len(armature_objs)} 个绑定物体中合并 {merged_count} 个顶点组到活动骨骼")
         return {'FINISHED'}
 
 
 ########################## Divider ##########################
 
-# CSV 文件选择对话框的预览缓存（三个CSV骨骼Operator的draw共用）
-_CSV_PREVIEW_MAX_ROWS = 5      # 预览行数：表头行 + 最多4行数据
-_CSV_PREVIEW_MAX_COLUMNS = 8   # 预览最多显示的列数
-_CSV_CELL_MAX_CHARS = 12       # 预览单元格最大字符数
-
-_csv_preview_cache = {
-    "path": None,    # 上次读取的文件路径
-    "mtime": None,   # 上次读取时的文件修改时间
-    "columns": 0,    # 全表最大列数
-    "width": [],     # 预览各行宽度
-    "rows": [],      # 预览行（表头行 + 最多4行数据）
-    "error": None,   # 读取失败原因
-}
-
-
-def _refresh_csv_preview(filepath):
-    """按 filepath+mtime 判断是否需要重读CSV，刷新模块级预览缓存。"""
+def get_weighted_bone_names(context, armature_objs):
+    """收集所有绑定物体上存在非零权重的顶点组名称"""
+    names = set()
+    wm = context.window_manager
+    wm.progress_begin(0, len(armature_objs))
     try:
-        mtime = os.stat(filepath).st_mtime if filepath else None
-    except OSError:
-        mtime = None
-
-    if (_csv_preview_cache["path"] == filepath
-            and _csv_preview_cache["mtime"] == mtime):
-        return
-
-    csv_data, err = _read_csv_file(filepath)
-    _csv_preview_cache["path"] = filepath
-    _csv_preview_cache["mtime"] = mtime
-    _csv_preview_cache["width"] = []
-    _csv_preview_cache["rows"] = []
-    _csv_preview_cache["columns"] = 0
-    if err or not csv_data:
-        _csv_preview_cache["error"] = err or "CSV文件内容为空"
-        return
-
-    _csv_preview_cache["error"] = None
-    _csv_preview_cache["columns"] = max(len(row) for row in csv_data)
-    _csv_preview_cache["width"] = [len(row) for row in csv_data[:_CSV_PREVIEW_MAX_ROWS]]
-    _csv_preview_cache["rows"] = [list(row) for row in csv_data[:_CSV_PREVIEW_MAX_ROWS]]
+        for obj_index, obj in enumerate(armature_objs):
+            index_to_name = {vg.index: vg.name for vg in obj.vertex_groups}
+            for vertex in obj.data.vertices:
+                for group in vertex.groups:
+                    if group.weight > 0.0:
+                        names.add(index_to_name[group.group])
+            wm.progress_update(obj_index)
+    finally:
+        wm.progress_end()
+    return names
 
 
-def _truncate_csv_cell(text):
-    """预览单元格文本截断，避免拉宽对话框侧栏。"""
-    return text if len(text) <= _CSV_CELL_MAX_CHARS else text[:_CSV_CELL_MAX_CHARS] + "…"
+def _select_bones_by_weight(operator, context, weighted):
+    """按是否有权重选择骨架骨骼，weighted=False 时选择无权重骨骼"""
+    armature = context.active_object
+    armature_objs = get_armature_objects(context, armature)
+    if not armature_objs:
+        operator.report({'WARNING'}, "骨架没有绑定任何网格物体")
+        return None
+
+    weighted_names = get_weighted_bone_names(context, armature_objs)
+    selected_count = 0
+    for pose_bone in armature.pose.bones:
+        is_selected = (pose_bone.name in weighted_names) == weighted
+        _select_pose_bone(pose_bone, is_selected)
+        if is_selected:
+            selected_count += 1
+    return selected_count
 
 
-def _col_index(value):
-    """界面上的1基列号 -> 表内0基索引；小于1时按第1列处理。"""
-    return max(0, int(value) - 1)
+class O_SelectWeightedBones(bpy.types.Operator):
+    bl_idname = "xqfa.vertex_groups_add_bone_number"
+    bl_label = "选择有权重骨骼"
+    bl_description = "选择骨架的绑定物体中带权重的骨骼"
+
+    @classmethod
+    def poll(cls, context):
+        if context.mode != 'POSE':
+            cls.poll_message_set("需在姿态模式下使用")
+            return False
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            cls.poll_message_set("请选择一个骨架")
+            return False
+        return True
+
+    def execute(self, context):
+        selected_count = _select_bones_by_weight(self, context, weighted=True)
+        if selected_count is None:
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"已选择 {selected_count} 个有权重骨骼")
+        return {'FINISHED'}
 
 
-def _draw_csv_import_ui(layout, operator, role_props):
-    """在文件选择对话框侧栏绘制CSV预览（选中列高亮+角色色标）、跳过首行开关与列号输入。
+class O_SelectUnweightedBones(bpy.types.Operator):
+    bl_idname = "xqfa.vertex_groups_remove_bone_number"
+    bl_label = "选择无权重骨骼"
+    bl_description = "选择骨架的绑定物体中不带权重的骨骼"
 
-    role_props: (IntProperty属性名, 预览标记, 角色名, 色标图标名) 元组的元组；列号均为1基。
-    """
-    _refresh_csv_preview(operator.filepath)
-    cache = _csv_preview_cache
+    @classmethod
+    def poll(cls, context):
+        if context.mode != 'POSE':
+            cls.poll_message_set("需在姿态模式下使用")
+            return False
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            cls.poll_message_set("请选择一个骨架")
+            return False
+        return True
 
-    # 计算选中列(0基) -> [(标记, 图标), ...]（同一列可被多个角色选中；<=0 视为关闭）
-    col_tags = {}
-    for prop_name, tag, _role, icon in role_props:
-        value = int(getattr(operator, prop_name, 1))
-        if value <= 0:
-            continue
-        col_tags.setdefault(value - 1, []).append((tag, icon))
+    def execute(self, context):
+        selected_count = _select_bones_by_weight(self, context, weighted=False)
+        if selected_count is None:
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"已选择 {selected_count} 个无权重骨骼")
+        return {'FINISHED'}
 
-    box = layout.box()
-    box.label(text="CSV 预览", icon='TEXT')
 
-    if cache["error"]:
-        err_box = box.box()
-        err_box.label(text="读取失败：", icon='ERROR')
-        err_box.label(text=cache["error"], icon='BLANK1')
-    elif not cache["rows"]:
-        box.label(text="（无内容）", icon='BLANK1')
-
-    for row in cache["rows"]:
-        row_layout = box.row(align=True)
-        cells = row[:_CSV_PREVIEW_MAX_COLUMNS]
-        if not cells:
-            row_layout.label(text="（空行）", icon='BLANK1')
-            continue
-        for col_idx, cell in enumerate(cells):
-            text = _truncate_csv_cell(str(cell))
-            tags = col_tags.get(col_idx)
-            if not tags:
-                row_layout.label(text=text)
-                continue
-            # label() 返回 None，alert 必须设在容器布局上
-            cell_col = row_layout.column(align=True)
-            cell_col.alert = True
-            marks = "".join(tag for tag, _icon in tags)
-            cell_col.label(text=f"{text}〔{marks}〕", icon=tags[0][1])
-
-    columns = cache["columns"]
-    if columns > _CSV_PREVIEW_MAX_COLUMNS:
-        box.label(text=f"+{columns - _CSV_PREVIEW_MAX_COLUMNS} 列", icon='INFO')
-
-    box.prop(operator, "skip_first_row")
-    box.label(text="列号从 1 开始；填 -1 表示关闭该列", icon='INFO')
-    for prop_name, tag, role, icon in role_props:
-        row = box.row(align=True)
-        row.label(text=f"〔{tag}〕{role}", icon=icon)
-        row.prop(operator, prop_name, text="")
-
+########################## Divider ##########################
 
 class O_BoneSimpleMapping(bpy.types.Operator, ImportHelper):
     bl_idname = "xqfa.simple_mapping"
@@ -860,14 +582,7 @@ class O_BoneSimpleMapping(bpy.types.Operator, ImportHelper):
                             child.parent = target_eb
 
                     # 处理顶点组
-                    for obj in armature_objs:
-                        if bone_name not in obj.vertex_groups:
-                            obj.vertex_groups.new(name=bone_name)
-                        if target_name not in obj.vertex_groups:
-                            obj.vertex_groups.new(name=target_name)
-                        merge_vertex_groups(obj, bone_name, target_name)
-                        if bone_name in obj.vertex_groups:
-                            obj.vertex_groups.remove(obj.vertex_groups[bone_name])
+                    merge_vertex_groups_on_objects(armature_objs, bone_name, target_name)
 
                     bones_to_delete.add(bone_name)
                     if pair_index % step == 0:
@@ -1164,8 +879,6 @@ class O_AddArmatureModifier(bpy.types.Operator):
             active = context.active_object
             if active and active.type == 'ARMATURE':
                 scene.add_armature_object = active
-            elif scene.vg_source_armature:
-                scene.add_armature_object = scene.vg_source_armature
         return context.window_manager.invoke_props_dialog(self, width=300)
 
     def draw(self, context):
@@ -1196,33 +909,9 @@ class O_AddArmatureModifier(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def auto_set_vg_armature_handler(scene, depsgraph):
-    """进入姿态模式时自动设置 vg_source_armature 为活动骨架"""
-    if scene.vg_source_armature is not None:
-        return
-
-    # 早退：本次 depsgraph 更新全部是无关物体（非骨架）的纯几何更新时，
-    # 跳过全场景扫描，避免每次场景更新都做重活
-    # 注：DepsgraphUpdate 只有 id / is_updated_geometry 等属性，没有 object
-    def _skippable(upd):
-        uid = upd.id
-        return (isinstance(uid, bpy.types.Object)
-                and uid.type != 'ARMATURE'
-                and bool(getattr(upd, "is_updated_geometry", False)))
-
-    updates = getattr(depsgraph, 'updates', None)
-    if updates and all(_skippable(upd) for upd in updates):
-        return
-
-    for obj in scene.objects:
-        if obj.type == 'ARMATURE' and obj.mode == 'POSE':
-            scene.vg_source_armature = obj
-            break
-
-
 class P_VertexGroups(bpy.types.Panel):
     bl_idname = "X_PT_VertexGroups"
-    bl_label = "骨骼与顶点组"
+    bl_label = "骨骼"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'XQFA'
@@ -1230,44 +919,34 @@ class P_VertexGroups(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # 只有下拉列表选中“骨骼与顶点组”时才显示
+        # 只有下拉列表选中“骨骼”时才显示
         return getattr(context.scene, 'active_xbone_subpanel', '') == 'BoneVertexGroups'
 
     def draw(self, context):
         layout = self.layout
+
         col = layout.column(align=True)
         row = col.row(align=True)
         row.operator(BONE_OT_merge_to_parent.bl_idname, text="合并到父级", icon="BONE_DATA")
         row.operator(BONE_OT_merge_to_active.bl_idname, text="合并到活动", icon="BONE_DATA")
-
-        box = layout.box()
-
-        col = box.column(align=True)
-        col.prop(context.scene, "vg_source_armature", text="", icon="ARMATURE_DATA")
-        col.prop(context.scene, "vg_source_mesh", text="", icon="MESH_DATA")
         row = col.row(align=True)
         row.operator(VG_OT_merge_to_parent.bl_idname, text=VG_OT_merge_to_parent.bl_label, icon="GROUP_VERTEX")
         row.operator(VG_OT_merge_to_active.bl_idname, text=VG_OT_merge_to_active.bl_label, icon="GROUP_VERTEX")
-        col.operator(VG_OT_delete_corresponding.bl_idname, text=VG_OT_delete_corresponding.bl_label, icon="TRASH")
-        row = col.row(align=True)
-        row.operator(O_NoVgDelBone.bl_idname, text=O_NoVgDelBone.bl_label, icon="BONE_DATA")
-        row.operator(O_NoBoneDelVg.bl_idname, text=O_NoBoneDelVg.bl_label, icon="GROUP_VERTEX")
         row = col.row(align=True)
         row.operator(O_SelectWeightedBones.bl_idname, text=O_SelectWeightedBones.bl_label, icon="LINENUMBERS_ON")
         row.operator(O_SelectUnweightedBones.bl_idname, text=O_SelectUnweightedBones.bl_label, icon="LINENUMBERS_ON")
 
-        box = layout.box()
-        col = box.column(align=True)
+        layout.separator()
+
+        col = layout.column(align=True)
         row = col.row(align=True)
         row.operator(O_AddArmatureModifier.bl_idname, text=O_AddArmatureModifier.bl_label, icon="ARMATURE_DATA")
         row.operator(O_ClearArmatureModifiers.bl_idname, text=O_ClearArmatureModifiers.bl_label, icon="TRASH")
 
+        layout.separator()
 
-        box = layout.box()
-        
-        box.operator(O_BonePosePrint.bl_idname, text=O_BonePosePrint.bl_label, icon='COPYDOWN')
-
-        col = box.column(align=True)
+        col = layout.column(align=True)
+        col.operator(O_BonePosePrint.bl_idname, text=O_BonePosePrint.bl_label, icon='COPYDOWN')
         col.operator(O_BoneCSVSelect.bl_idname, text=O_BoneCSVSelect.bl_label, icon="PLAY")
         col.operator(O_BoneSimpleMapping.bl_idname, icon="PLAY")
         col.operator(O_BoneRenameMapping.bl_idname, icon="PLAY")
@@ -1277,15 +956,12 @@ class P_VertexGroups(bpy.types.Panel):
 ########################## Divider ##########################
 
 classes = (
-    O_NoVgDelBone,
-    O_NoBoneDelVg,
     O_SelectWeightedBones,
     O_SelectUnweightedBones,
     BONE_OT_merge_to_parent,
     BONE_OT_merge_to_active,
     VG_OT_merge_to_parent,
     VG_OT_merge_to_active,
-    VG_OT_delete_corresponding,
     O_BoneSimpleMapping,
     O_BoneRenameMapping,
     O_BoneCSVSelect,
@@ -1300,19 +976,10 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
 
-    bpy.types.Scene.vg_source_mesh = bpy.props.PointerProperty(type=bpy.types.Object, poll=has_mesh_poll)
-    bpy.types.Scene.vg_source_armature = bpy.props.PointerProperty(type=bpy.types.Object, poll=has_armature_poll)
     bpy.types.Scene.add_armature_object = bpy.props.PointerProperty(type=bpy.types.Object, poll=has_armature_poll)
-
-    bpy.app.handlers.depsgraph_update_post.append(auto_set_vg_armature_handler)
 
 def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 
-    if auto_set_vg_armature_handler in bpy.app.handlers.depsgraph_update_post:
-        bpy.app.handlers.depsgraph_update_post.remove(auto_set_vg_armature_handler)
-
-    del bpy.types.Scene.vg_source_mesh
-    del bpy.types.Scene.vg_source_armature
     del bpy.types.Scene.add_armature_object

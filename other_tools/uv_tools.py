@@ -169,6 +169,74 @@ def _collect_selected_uv(bm, uv_layer, sync):
     return list(_selected_node_loops(bm, uv_layer, sync).keys())
 
 
+def _uv_edge_key(uv_a, uv_b):
+    """边两端角点 UV 组成的无序键，用于比较同一条边在两个面上的 UV 是否一致"""
+    ka = (round(uv_a.x, 6), round(uv_a.y, 6))
+    kb = (round(uv_b.x, 6), round(uv_b.y, 6))
+    return (ka, kb) if ka <= kb else (kb, ka)
+
+
+def _collect_island_border_uv(bm, uv_layer, sync):
+    """收集选中 UV 所在孤岛的边缘角点 UV（按坐标去重）
+
+    UV 空间的连通性：两个面共享一条边，且该边在两个面上的两个角点
+    UV 一致（缝合边、UV 拆分处不一致）才算同一孤岛。从包含选中 UV
+    的面出发 BFS 得到孤岛，孤岛边缘 = 开放边、非流形边或两侧 UV
+    不一致的边；边缘角点即边界边在孤岛面一侧的两个角点 UV。
+    """
+    seed_loops = [
+        l for loops in _selected_node_loops(bm, uv_layer, sync).values() for l in loops
+    ]
+    if not seed_loops:
+        return []
+
+    # 每条边在各面内的两个角点 UV：loop.edge == e，另一角为 loop.link_loop_next
+    edge_face_uvs = {}
+    for f in bm.faces:
+        for l in f.loops:
+            uv_a = l[uv_layer].uv
+            uv_b = l.link_loop_next[uv_layer].uv
+            edge_face_uvs.setdefault(l.edge, []).append((f, uv_a, uv_b))
+
+    # UV 连通图 BFS
+    seed_faces = {l.face for l in seed_loops}
+    visited = set(seed_faces)
+    adjacency = {}
+    for entries in edge_face_uvs.values():
+        if len(entries) != 2:
+            continue  # 开放边 / 非流形边不参与连通
+        (f1, a1, b1), (f2, a2, b2) = entries
+        if _uv_edge_key(a1, b1) != _uv_edge_key(a2, b2):
+            continue  # UV 拆分处不连通
+        adjacency.setdefault(f1, []).append(f2)
+        adjacency.setdefault(f2, []).append(f1)
+
+    stack = list(seed_faces)
+    while stack:
+        f = stack.pop()
+        for nf in adjacency.get(f, ()):
+            if nf not in visited:
+                visited.add(nf)
+                stack.append(nf)
+
+    # 收集孤岛边缘角点
+    border = set()
+    for entries in edge_face_uvs.values():
+        in_island = [ent for ent in entries if ent[0] in visited]
+        if not in_island:
+            continue
+        is_border = len(entries) != 2 or len(in_island) == 1
+        if not is_border:
+            # 两侧面都在孤岛内：UV 不一致说明 BFS 没穿过这条边，也是边界
+            (f1, a1, b1), (f2, a2, b2) = entries
+            is_border = _uv_edge_key(a1, b1) != _uv_edge_key(a2, b2)
+        if is_border:
+            for _f, a, b in in_island:
+                border.add((round(a.x, 6), round(a.y, 6)))
+                border.add((round(b.x, 6), round(b.y, 6)))
+    return list(border)
+
+
 def _loop_uv_records(bm, uv_layer, sync=None):
     """按 (面序号, 环序号) 记录 UV 坐标。
 
@@ -251,7 +319,9 @@ class XQFA_OT_UVSnapAddLayer(bpy.types.Operator):
     """新建一个吸附层，用于分层管理吸附点"""
     bl_idname = "xqfa.uv_snap_add_layer"
     bl_label = "新建吸附层"
-    bl_description = "新建一个吸附层，用于分层管理吸附点"
+    bl_description = ("新建一个吸附层，用于分层管理吸附点\n"
+                      "编辑模式下有选中 UV 时，会自动把选中 UV 所在孤岛的\n"
+                      "边缘角点指定到新层（孤岛边界为缝合边/UV 拆分处/开放边）")
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -262,6 +332,22 @@ class XQFA_OT_UVSnapAddLayer(bpy.types.Operator):
         layer.name = f"吸附层 {len(layers)}"
         layer.color = _random_distinct_color(existing_colors)
         scene.xqfa_uv_snap_active_layer = len(layers) - 1
+
+        # 自动指定：编辑模式下有选中 UV 时，把所在孤岛边缘加入新层
+        added = 0
+        total = 0
+        obj = context.active_object
+        if obj is not None and obj.type == 'MESH' and obj.mode == 'EDIT':
+            bm = bmesh.from_edit_mesh(obj.data)
+            uv_layer = bm.loops.layers.uv.active
+            if uv_layer is not None:
+                sync = scene.tool_settings.use_uv_select_sync
+                border = _collect_island_border_uv(bm, uv_layer, sync)
+                total = len(border)
+                added = sum(1 for (u, v) in border if _add_point(layer, u, v))
+
+        if added:
+            self.report({'INFO'}, f"已新建吸附层，自动添加 {added} 个孤岛边缘吸附点（边缘共 {total} 个角点）")
         return {'FINISHED'}
 
 
@@ -712,6 +798,9 @@ class XQFA_OT_UVSnapMove(bpy.types.Operator):
 
 _draw_handle = None
 
+# 吸附点圆点的固定显示半径（像素），不随任何设置变化
+_POINT_DOT_RADIUS = 3.0
+
 
 def _append_circle(coords, indices, cx, cy, radius, segments=14):
     """向顶点/索引列表追加一个实心圆（三角扇形）"""
@@ -723,6 +812,58 @@ def _append_circle(coords, indices, cx, cy, radius, segments=14):
     for i in range(segments):
         nxt = (i + 1) % segments
         indices.append((base, base + 1 + i, base + 1 + nxt))
+
+
+def _convex_hull(points):
+    """Andrew monotone chain：返回 UV 空间的凸包顶点（逆时针，去掉共线点）"""
+    pts = sorted(set(points))
+    if len(pts) <= 2:
+        return pts
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+
+    return lower[:-1] + upper[:-1]
+
+
+# 凸包缓存：层指针 -> (点集签名, 凸包顶点)，避免每帧重算
+_hull_cache = {}
+
+
+def _layer_hull(layer):
+    """取层的凸包（UV 坐标），按点集签名缓存
+
+    签名用点数与坐标和，点被增删或移动后自动失效；凸包是相似变换不变量，
+    所以视野缩放/平移时无需重算。
+    """
+    points = layer.points
+    signature = (
+        len(points),
+        sum(p.u for p in points),
+        sum(p.v for p in points),
+    )
+    key = layer.as_pointer()
+    cached = _hull_cache.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+
+    hull = _convex_hull([(p.u, p.v) for p in points])
+    if len(_hull_cache) > 256:
+        _hull_cache.clear()
+    _hull_cache[key] = (signature, hull)
+    return hull
 
 
 def _draw_uv_snap_overlay():
@@ -747,41 +888,83 @@ def _draw_uv_snap_overlay():
     if view2d is None:
         return
 
-    radius = scene.xqfa_uv_snap_marker_size
     show_names = scene.xqfa_uv_snap_show_names
+    show_all_points = scene.xqfa_uv_snap_show_all_points
+    text_size = scene.xqfa_uv_snap_text_size
+    active_index = scene.xqfa_uv_snap_active_layer
 
     gpu.state.blend_set('ALPHA')
     try:
         shader = gpu.shader.from_builtin('UNIFORM_COLOR')
-        for layer in layers:
+
+        # 第一遍：画完所有层的高亮区域（填充/描边/吸附点）。
+        # 区域渲染只依赖层数据与当前层选择，与「显示层名」开关完全无关；
+        # 层名放到第二遍统一绘制，不会打断或覆盖任何层的高亮。
+        drawn_layers = []
+        for layer_index, layer in enumerate(layers):
             if not layer.enabled or not len(layer.points):
                 continue
 
-            coords = []
-            indices = []
-            labels = []
-            for p in layer.points:
-                pos = view2d.view_to_region(p.u, p.v, clip=False)
+            is_active = layer_index == active_index
+            color = tuple(layer.color)
+            rgba = (color[0], color[1], color[2], 1.0)
+
+            # 凸包 -> 区域坐标；凸包对缩放/平移不变，无需每帧重算
+            region_pts = []
+            for u, v in _layer_hull(layer):
+                pos = view2d.view_to_region(u, v, clip=False)
                 if pos is None:
                     continue
-                px, py = pos[0], pos[1]
-                _append_circle(coords, indices, px, py, radius)
-                if show_names:
-                    labels.append((px, py))
+                region_pts.append((pos[0], pos[1]))
+            if not region_pts:
+                continue
 
-            if indices:
-                batch = batch_for_shader(shader, 'TRIS', {"pos": coords}, indices=indices)
-                shader.uniform_float("color", tuple(layer.color))
+            fill_alpha = 0.30 if is_active else 0.14
+            line_alpha = 1.0 if is_active else 0.55
+
+            # 区域填充（凸多边形可直接扇形三角化）
+            if len(region_pts) >= 3:
+                indices = [(0, i, i + 1) for i in range(1, len(region_pts) - 1)]
+                batch = batch_for_shader(shader, 'TRIS', {"pos": region_pts}, indices=indices)
+                shader.uniform_float("color", (rgba[0], rgba[1], rgba[2], fill_alpha))
                 batch.draw(shader)
 
-            if labels:
-                font_id = 0
-                blf.size(font_id, 14)
-                blf.color(font_id, layer.color[0], layer.color[1], layer.color[2], 1.0)
-                off = radius + 3.0
-                for px, py in labels:
-                    blf.position(font_id, px + off, py - 5.0, 0)
-                    blf.draw(font_id, layer.name)
+            # 区域描边（闭合一周）
+            if len(region_pts) >= 2:
+                outline = region_pts + [region_pts[0]]
+                batch = batch_for_shader(shader, 'LINE_STRIP', {"pos": outline})
+                shader.uniform_float("color", (rgba[0], rgba[1], rgba[2], line_alpha))
+                batch.draw(shader)
+
+            # 吸附点：当前层总是显示，「显示全部点」开启时其他层也显示；
+            # 固定像素大小，不随文字大小设置变化
+            if is_active or show_all_points or len(layer.points) <= 2:
+                dot_coords = []
+                dot_indices = []
+                for p in layer.points:
+                    pos = view2d.view_to_region(p.u, p.v, clip=False)
+                    if pos is None:
+                        continue
+                    _append_circle(dot_coords, dot_indices, pos[0], pos[1], _POINT_DOT_RADIUS, segments=10)
+                if dot_indices:
+                    batch = batch_for_shader(shader, 'TRIS', {"pos": dot_coords}, indices=dot_indices)
+                    shader.uniform_float("color", (rgba[0], rgba[1], rgba[2], line_alpha))
+                    batch.draw(shader)
+
+            drawn_layers.append((layer, rgba, region_pts))
+
+        # 第二遍：层名统一画在所有高亮之上（颜色同层色、不透明）。
+        # 「显示层名」开关只增删这里的文字，对上面的高亮绘制零影响。
+        if show_names:
+            font_id = 0
+            blf.size(font_id, text_size)
+            for layer, rgba, region_pts in drawn_layers:
+                cx = sum(x for x, _ in region_pts) / len(region_pts)
+                cy = sum(y for _, y in region_pts) / len(region_pts)
+                blf.color(font_id, rgba[0], rgba[1], rgba[2], 1.0)
+                text_w, text_h = blf.dimensions(font_id, layer.name)
+                blf.position(font_id, cx - text_w * 0.5, cy - text_h * 0.5, 0)
+                blf.draw(font_id, layer.name)
     finally:
         gpu.state.blend_set('NONE')
 
@@ -811,10 +994,11 @@ class XQFA_PT_UVSnapPoints(bpy.types.Panel):
         scene = context.scene
 
         col = layout.column(align=True)
-        col.prop(scene, "xqfa_uv_snap_show_overlay", text="高亮显示吸附点")
+        col.prop(scene, "xqfa_uv_snap_show_overlay", text="高亮显示吸附区域")
         row = col.row(align=True)
         row.prop(scene, "xqfa_uv_snap_show_names", text="显示层名")
-        row.prop(scene, "xqfa_uv_snap_marker_size", text="大小")
+        row.prop(scene, "xqfa_uv_snap_text_size", text="文字大小")
+        col.prop(scene, "xqfa_uv_snap_show_all_points", text="全部点")
 
         row = layout.row(align=True)
         row.prop(
@@ -905,8 +1089,13 @@ def register():
     bpy.types.Scene.xqfa_uv_snap_show_names = bpy.props.BoolProperty(
         name="显示层名", default=True,
     )
-    bpy.types.Scene.xqfa_uv_snap_marker_size = bpy.props.FloatProperty(
-        name="标记大小", default=6.0, min=2.0, max=30.0,
+    bpy.types.Scene.xqfa_uv_snap_show_all_points = bpy.props.BoolProperty(
+        name="显示全部点",
+        description="开启后所有启用层的吸附点都显示圆点；关闭时只有当前层显示",
+        default=False,
+    )
+    bpy.types.Scene.xqfa_uv_snap_text_size = bpy.props.IntProperty(
+        name="文字大小", default=14, min=6, max=48,
     )
     bpy.types.Scene.xqfa_uv_snap_enabled = bpy.props.BoolProperty(
         name="启用吸附",
@@ -945,7 +1134,8 @@ def unregister():
         'xqfa_uv_snap_active_layer',
         'xqfa_uv_snap_show_overlay',
         'xqfa_uv_snap_show_names',
-        'xqfa_uv_snap_marker_size',
+        'xqfa_uv_snap_show_all_points',
+        'xqfa_uv_snap_text_size',
         'xqfa_uv_snap_enabled',
         'xqfa_uv_snap_distance',
     ):

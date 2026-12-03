@@ -13,7 +13,7 @@ bl_info = {
 
 ########################## Divider ##########################
 from . import panel
-from .bone_tools import bone_and_vertex_groups, bone_pose, bone_edit
+from .bone_tools import bone, bone_pose, bone_edit
 from .attribute_tools import vertex_groups, shapekey, uv, vertex_colors, face_bool
 from .other_tools import misc, rename_tools, uv_tools, wwmi_tools
 from .material_tools import material, material_snapshot
@@ -21,7 +21,7 @@ from .material_tools import material, material_snapshot
 # 注册插件
 def register():
     panel.register()
-    bone_and_vertex_groups.register()
+    bone.register()
     bone_pose.register()
     bone_edit.register()
     vertex_groups.register()
@@ -39,7 +39,7 @@ def register():
 # 注销插件
 def unregister():
     panel.unregister()
-    bone_and_vertex_groups.unregister()
+    bone.unregister()
     bone_pose.unregister()
     bone_edit.unregister()
     vertex_groups.unregister()

@@ -5,7 +5,7 @@ import bpy
 # 唯一编号从 0 开始：旧版本存档里保存的枚举值 0 仍能匹配到有效项，避免
 # "current value '0' matches no enum" 警告
 SUBPANEL_ITEMS = (
-    ('BoneVertexGroups', "骨骼与顶点组", "骨骼/顶点组清理、合并与 CSV 工具", 'BONE_DATA', 0),
+    ('BoneVertexGroups', "骨骼", "骨骼合并、权重选择与 CSV 工具", 'BONE_DATA', 0),
     ('VertexGroups', "顶点组", "顶点组清理、匹配重命名与顺序复制", 'GROUP_VERTEX', 1),
     ('ShapeKeys', "形态键", "形态键匹配重命名、排序、清理与传递", 'SHAPEKEY_DATA', 2),
     ('UVMap', "UV贴图", "UV 贴图的增删与编辑工具", 'UV', 3),

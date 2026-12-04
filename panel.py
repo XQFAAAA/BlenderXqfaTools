@@ -12,7 +12,6 @@ SUBPANEL_ITEMS = (
     ('VertexColors', "顶点色", "顶点色属性的增删与转换", 'COLOR', 4),
     ('FaceGroups', "面组", "材质转面组与面组清理", 'FACE_MAPS', 5),
     ('Misc', "测试", "杂项测试工具", 'TOOL_SETTINGS', 6),
-    ('Rename', "重命名", "物体/数据批量重命名", 'SORTALPHA', 7),
     ('WWMI', "WWMI", "WWMI mod 工作流工具", 'EXPORT', 8),
 )
 

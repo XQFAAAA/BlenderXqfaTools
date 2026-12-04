@@ -15,7 +15,7 @@ bl_info = {
 from . import panel
 from .bone_tools import bone, bone_pose, bone_edit
 from .attribute_tools import vertex_groups, shapekey, uv, vertex_colors, face_bool
-from .other_tools import misc, rename_tools, uv_tools, wwmi_tools
+from .other_tools import misc, uv_tools, wwmi_tools
 from .material_tools import material, material_snapshot
 
 # 注册插件
@@ -30,7 +30,6 @@ def register():
     vertex_colors.register()
     face_bool.register()
     misc.register()
-    rename_tools.register()
     uv_tools.register()
     wwmi_tools.register()
     material.register()
@@ -47,7 +46,6 @@ def unregister():
     uv.unregister()
     vertex_colors.unregister()
     face_bool.unregister()
-    rename_tools.unregister()
     uv_tools.unregister()
     wwmi_tools.unregister()
     misc.unregister()

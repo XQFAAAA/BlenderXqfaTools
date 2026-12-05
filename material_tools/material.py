@@ -902,6 +902,29 @@ class XQFA_OT_toggle_image_colorspace(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class XQFA_OT_set_all_images_channel_packed(bpy.types.Operator):
+    """把 Blender 内所有图像的 Alpha 模式统一设为通道打包"""
+    bl_idname = "xqfa.set_all_images_channel_packed"
+    bl_label = "全部图像通道打包"
+    bl_description = "遍历 Blender 内的所有图像，把 Alpha 模式统一设置为「通道打包」"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        changed = 0
+        for img in bpy.data.images:
+            if img.alpha_mode == 'CHANNEL_PACKED':
+                continue
+            try:
+                img.alpha_mode = 'CHANNEL_PACKED'
+                changed += 1
+            except (AttributeError, TypeError):
+                # 个别图像（如合成器结果）不允许修改 Alpha 模式
+                continue
+
+        self.report({'INFO'}, f"已将 {changed} 张图像的 Alpha 设为通道打包（共 {len(bpy.data.images)} 张）")
+        return {'FINISHED'}
+
+
 def draw_external_edit_menu(self, context):
     """在节点编辑器右键菜单中添加外部编辑选项"""
     node = _get_active_node(context)
@@ -930,6 +953,7 @@ class XQFA_PT_material_tools(bpy.types.Panel):
         col.operator(XQFA_OT_extract_id_masks.bl_idname, icon='FILTER')
         col.operator(XQFA_OT_set_image_rgba.bl_idname, icon='COLOR')
         col.operator(XQFA_OT_toggle_image_colorspace.bl_idname, icon='MOD_COLOR_BALANCE')
+        col.operator(XQFA_OT_set_all_images_channel_packed.bl_idname, icon='IMAGE_ALPHA')
         col.operator(XQFA_OT_toggle_view_transform.bl_idname, icon='MOD_TONEMAP')
 
 classes = (
@@ -942,6 +966,7 @@ classes = (
     XQFA_OT_set_image_rgba,
     XQFA_OT_external_edit_image,
     XQFA_OT_toggle_image_colorspace,
+    XQFA_OT_set_all_images_channel_packed,
     XQFA_OT_toggle_view_transform,
     XQFA_PT_material_tools,
 )

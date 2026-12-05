@@ -10,7 +10,6 @@ SUBPANEL_ITEMS = (
     ('ShapeKeys', "形态键", "形态键匹配重命名、排序、清理与传递", 'SHAPEKEY_DATA', 2),
     ('UVMap', "UV贴图", "UV 贴图的增删与编辑工具", 'UV', 3),
     ('VertexColors', "顶点色", "顶点色属性的增删与转换", 'COLOR', 4),
-    ('FaceGroups', "面组", "材质转面组与面组清理", 'FACE_MAPS', 5),
     ('Misc', "测试", "杂项测试工具", 'TOOL_SETTINGS', 6),
     ('WWMI', "WWMI", "WWMI mod 工作流工具", 'EXPORT', 8),
 )

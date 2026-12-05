@@ -14,9 +14,9 @@ bl_info = {
 ########################## Divider ##########################
 from . import panel
 from .bone_tools import bone, bone_pose, bone_edit
-from .attribute_tools import vertex_groups, shapekey, uv, vertex_colors, face_bool
+from .attribute_tools import vertex_groups, shapekey, uv, vertex_colors
 from .other_tools import misc, uv_tools, wwmi_tools
-from .material_tools import material, material_snapshot
+from .material_tools import material
 
 # 注册插件
 def register():
@@ -28,12 +28,10 @@ def register():
     shapekey.register()
     uv.register()
     vertex_colors.register()
-    face_bool.register()
     misc.register()
     uv_tools.register()
     wwmi_tools.register()
     material.register()
-    material_snapshot.register()
 
 # 注销插件
 def unregister():
@@ -45,12 +43,10 @@ def unregister():
     shapekey.unregister()
     uv.unregister()
     vertex_colors.unregister()
-    face_bool.unregister()
     uv_tools.unregister()
     wwmi_tools.unregister()
     misc.unregister()
     material.unregister()
-    material_snapshot.unregister()
 
 
 if __name__ == "__main__":

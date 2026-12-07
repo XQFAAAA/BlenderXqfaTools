@@ -338,51 +338,59 @@ class O_SwapPoseRest(bpy.types.Operator):
         """执行交换操作"""
         # 获取当前选中的骨架对象
         armature = context.object
+        # context.selected_pose_bones 会带上场景中其它被选中骨架的骨骼，
+        # 不同骨架的同名骨骼会互相覆盖，必须只保留当前骨架的骨骼
+        selected_bones = [pbone for pbone in (context.selected_pose_bones or [])
+                          if pbone.id_data == armature]
         # 获取选中的姿态骨骼，如果没有选中则使用所有姿态骨骼
-        pose_bones = context.selected_pose_bones or armature.pose.bones
+        pose_bones = selected_bones or list(armature.pose.bones)
         
-        # 存储原始变换数据
-        original_transforms = {}
-        for bone in pose_bones:
-            # 保存每个骨骼的矩阵和基础矩阵
-            original_transforms[bone.name] = {
-                'matrix': bone.matrix.copy(),          # 骨骼的全局变换矩阵
-                'matrix_basis': bone.matrix_basis.copy()  # 骨骼的局部变换矩阵
-            }
-        
+        # 存储原始姿态矩阵（骨架空间）
+        original_transforms = {bone.name: bone.matrix.copy() for bone in pose_bones}
+
+        def _rest_depth(name):
+            # 沿父级链计算深度，父级优先处理
+            depth = 0
+            bone = armature.data.bones.get(name)
+            while bone and bone.parent:
+                depth += 1
+                bone = bone.parent
+            return depth
+
+        ordered_names = sorted(original_transforms, key=_rest_depth)
+
         # 切换到编辑模式以修改静置位置
         bpy.ops.object.mode_set(mode='EDIT')
         # 获取编辑模式下的骨骼数据
         edit_bones = armature.data.edit_bones
-        
-        # 一次性保存原静置矩阵，并把静置位置改为原姿态位置
-        # （避免逐骨骼切换模式：模式切换会触发数据重建，骨骼多时极慢）
+
+        # 必须先保存全部原静置矩阵再统一写入：
+        # 边读边写时，父级的静置改变会带走连接子级的头部，导致后续读到错误的原静置矩阵
         original_rest = {}
-        for bone_name, transforms in original_transforms.items():
+        for bone_name in ordered_names:
             edit_bone = edit_bones.get(bone_name)
             if edit_bone:
                 original_rest[bone_name] = edit_bone.matrix.copy()
-                edit_bone.matrix = transforms['matrix']
+
+        # 父级优先写入姿态矩阵，避免父级写入后带走已写好的连接子级头部
+        for bone_name in ordered_names:
+            edit_bone = edit_bones.get(bone_name)
+            if edit_bone:
+                edit_bone.matrix = original_transforms[bone_name]
 
         # 一次性回到姿态模式，把姿态设置为原静置位置
         bpy.ops.object.mode_set(mode='POSE')
 
-        def _rest_depth(name):
-            # 沿父级链计算深度，父级优先赋值，保证 pose_bone.matrix 的父级依赖计算正确
-            depth = 0
-            pb = armature.pose.bones.get(name)
-            while pb and pb.parent:
-                depth += 1
-                pb = pb.parent
-            return depth
-
+        # pose_bone.matrix 的赋值依赖父级已求值的姿态矩阵：
+        # 每根骨骼赋值后必须刷新一次，否则子级会基于过期的父级矩阵反算局部变换而错位
         for bone_name in sorted(original_rest, key=_rest_depth):
             pose_bone = armature.pose.bones.get(bone_name)
             if pose_bone:
                 pose_bone.matrix = original_rest[bone_name]
+                context.view_layer.update()
         
         # 报告操作结果
-        self.report({'INFO'}, f"已交换{len(pose_bones)}根骨骼的姿态和静置位置")
+        self.report({'INFO'}, f"已交换{len(original_rest)}根骨骼的姿态和静置位置")
         return {'FINISHED'}
     
 

@@ -1,5 +1,6 @@
 # type: ignore
 import bpy
+import bmesh
 import numpy as np
 import time
 from mathutils import kdtree
@@ -89,6 +90,9 @@ class DATA_PT_vertex_group_tools(bpy.types.Panel):
         col.operator(O_VertexGroupsCleanZeroWeight.bl_idname, text=O_VertexGroupsCleanZeroWeight.bl_label, icon="GROUP_VERTEX")
         col.operator(O_VertexGroupsDelNoneSelected.bl_idname, text=O_VertexGroupsDelNoneSelected.bl_label, icon="GROUP_VERTEX")
         col.operator(O_VertexGroupsDelAllSelected.bl_idname, text=O_VertexGroupsDelAllSelected.bl_label, icon="GROUP_VERTEX")
+
+        col = layout.column(align=True)
+        col.operator(O_VertexGroupsRigidify.bl_idname, text=O_VertexGroupsRigidify.bl_label, icon="RIGID_BODY")
 
         col = layout.column(align=True)
         col.operator(O_VertexGroupsMatchRename.bl_idname, text=O_VertexGroupsMatchRename.bl_label, icon="SORTBYEXT")
@@ -563,6 +567,62 @@ class O_VertexGroupsDelNoneSelected(bpy.types.Operator):
             self.report({'INFO'}, f"已删除 {total_removed} 个无权重顶点组: {detail}")
         else:
             self.report({'INFO'}, "未找到需要删除的无权重顶点组")
+        return {'FINISHED'}
+
+
+# ----------------------------------------------------------------
+# 刚体化：把选中顶点的权重全部替换为活动顶点的权重
+# ----------------------------------------------------------------
+class O_VertexGroupsRigidify(bpy.types.Operator):
+    """将选中顶点的权重全部设置为与活动顶点一致"""
+    bl_idname = "xqfa.vertex_groups_rigidify"
+    bl_label = "刚体化"
+    bl_description = "编辑模式下，把选中顶点的权重全部替换为活动顶点的权重\n活动顶点没有的顶点组会被清除，使这些顶点与活动顶点完全一致"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        if (context.mode != 'EDIT_MESH' or
+                context.active_object is None or
+                context.active_object.type != 'MESH'):
+            cls.poll_message_set("需在网格物体的编辑模式下使用")
+            return False
+        return True
+
+    def execute(self, context):
+        obj = context.active_object
+        mesh = obj.data
+        bm = bmesh.from_edit_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+
+        # 编辑模式下的活动顶点只能从选择历史里取（点选/框选的最后一个元素）
+        active_vert = bm.select_history.active
+        if not isinstance(active_vert, bmesh.types.BMVert) or not active_vert.select:
+            self.report({'WARNING'}, "没有活动顶点：请先在顶点选择模式下点选或框选出一个顶点")
+            return {'CANCELLED'}
+
+        deform_layer = bm.verts.layers.deform.active
+        if deform_layer is None:
+            self.report({'WARNING'}, "活动物体没有任何顶点组权重")
+            return {'CANCELLED'}
+
+        active_weights = {group_index: weight
+                          for group_index, weight in active_vert[deform_layer].items()
+                          if weight > 0.0}
+
+        changed = 0
+        for vert in bm.verts:
+            if not vert.select or vert is active_vert:
+                continue
+            deform = vert[deform_layer]
+            # 先清空再写入，保证结果与活动顶点完全一致（多余的顶点组被去掉）
+            deform.clear()
+            for group_index, weight in active_weights.items():
+                deform[group_index] = weight
+            changed += 1
+
+        bmesh.update_edit_mesh(mesh)
+        self.report({'INFO'}, f"已将 {changed} 个选中顶点的权重刚体化为活动顶点权重")
         return {'FINISHED'}
 
 
@@ -1259,6 +1319,7 @@ classes = (
     O_VertexGroupsDelAllSelected,
     O_VertexGroupsCleanZeroWeight,
     O_VertexGroupsDelNoneSelected,
+    O_VertexGroupsRigidify,
     O_VertexGroupsMatchRename,
     O_VertexGroupsSortMatch,
 )

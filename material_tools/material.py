@@ -440,7 +440,11 @@ class XQFA_OT_duplicate_packed_image(bpy.types.Operator):
             idx += 1
 
         # 4. 创建新图像并复制像素数据（统一转为4通道）
+        # 新建图像的默认色彩空间可能被其他插件改写，这里先显式对齐源图像，
+        # 避免像素写入与打包时按错误的色彩空间解释
+        src_colorspace = src_img.colorspace_settings.name
         new_img = bpy.data.images.new(name=name, width=w, height=h, alpha=True)
+        new_img.colorspace_settings.name = src_colorspace
         pixels = np.empty(w * h * src_img.channels, dtype=np.float32)
         src_img.pixels.foreach_get(pixels)
         data = pixels.reshape(h, w, src_img.channels)
@@ -450,12 +454,21 @@ class XQFA_OT_duplicate_packed_image(bpy.types.Operator):
             rgba[:, :, 3] = data[:, :, 3]
         else:
             rgba[:, :, 3] = 1.0
+
+        # 浮点图像的像素缓冲是场景线性的，而 8bit 缓冲按色彩空间编码存储（如 sRGB），
+        # 直接照抄会被再次解码导致颜色变暗，需先做 Linear→sRGB 编码
+        if src_img.is_float and 'srgb' in src_colorspace.lower():
+            rgb = rgba[:, :, :3]
+            mask = rgb <= 0.0031308
+            rgb[mask] *= 12.92
+            rgb[~mask] = 1.055 * np.power(np.maximum(rgb[~mask], 0.0), 1.0 / 2.4) - 0.055
+
         new_img.pixels.foreach_set(rgba.ravel())
 
-        # 5. 打包后复制色彩空间，避免像素数据被重新解释
+        # 5. 打包后再对齐一次色彩空间，防止打包过程把它重置为默认值
         new_img.alpha_mode = 'CHANNEL_PACKED'
         new_img.pack()
-        new_img.colorspace_settings.name = src_img.colorspace_settings.name
+        new_img.colorspace_settings.name = src_colorspace
 
         # 6. 延迟添加节点：等对话框关闭后 cursor_location 才会更新
         bpy.app.timers.register(_deferred_add_tex_node(name), first_interval=0.05)

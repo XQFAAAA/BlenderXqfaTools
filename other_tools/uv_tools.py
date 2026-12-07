@@ -291,6 +291,47 @@ def _has_live_unwrap_pins(bm, uv_layer):
     return False
 
 
+# ---------------------------------------------------------------------------
+# 触发一次「实时展开」
+#
+# 实时展开的解算器只存在于原生实现内部（begin / solve / end 都无法从 Python
+# 直接调用），必须借一个原生算子「空转」把它跑一遍。可选入口有两个：
+#   1) uv.move_on_axis：Blender 5.0 起提供。它内部先遍历一遍选中 UV
+#      （distance=0 时不产生任何位移），随后直接调用
+#      uvedit_live_unwrap_update()，也就是实时展开的 begin → solve → end，
+#      与拖拽固定点时的解算完全一致，且不依赖 transform 的运行状态；
+#   2) transform.translate(value=0)：老办法，靠 transform 执行阶段的
+#      recalcData 间接驱动同一套解算，新版里已不再可靠，只给 4.x 兜底。
+# 两者位移均为 0，不会移动任何 UV，UV 只会因解算器而改变。
+# ---------------------------------------------------------------------------
+
+def _uv_records_changed(obj, before):
+    """对比当前 UV 与 before 快照，判断解算是否真的改动了 UV"""
+    bm = bmesh.from_edit_mesh(obj.data)
+    uv_layer = bm.loops.layers.uv.active
+    if uv_layer is None:
+        return False
+    return _loop_uv_records(bm, uv_layer, None) != before
+
+
+def _trigger_live_unwrap_move_on_axis():
+    """用 uv.move_on_axis 空转，触发一次原生实时展开；算子不存在时返回 False"""
+    try:
+        bpy.ops.uv.move_on_axis(type='UDIM', axis='X', distance=0)
+        return True
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+
+
+def _trigger_live_unwrap_translate():
+    """退回原生的 0 单位移动，靠 transform 执行阶段触发实时展开"""
+    try:
+        bpy.ops.transform.translate(value=(0.0, 0.0, 0.0))
+        return True
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+
+
 def _uv_scale_per_pixel(view2d):
     """1 像素对应的 (U, V) 距离，用于像素与 UV 距离的换算"""
     p0 = view2d.region_to_view(0.0, 0.0)
@@ -549,11 +590,9 @@ class XQFA_OT_UVSnapLoadPreset(bpy.types.Operator):
 #
 # 为什么必须自建 modal：原生 UV Transform 每一帧都用“初始坐标 + 鼠标位移”
 # 绝对重算 UV，任何外部写入下一帧就被覆盖，无法从外部注入吸附；
-# 而“实时展开”的解算器只活在原生 transform 内部（C 层），Python 无入口。
-# 所以这里接管 G 键，自己完成“移动 + 吸附”，并在确认吸附后触发一次实时展开：
-# 先临时关闭「启用吸附」→ 执行一次原生 0 单位移动 → 再恢复开关；
-# 若该原生调用没有产生解算（0 位移本身不会移动任何点，只能靠解算器产生变化），
-# 再退回调用原生解算器 bpy.ops.uv.unwrap()，保证展开一定发生。
+# 而“实时展开”的解算器只活在原生实现内部（C 层），Python 无入口。
+# 所以这里接管 G 键，自己完成“移动 + 吸附”，并在确认吸附后借原生算子的
+# 空转跑一次实时展开（见上方「触发一次实时展开」）。
 #
 # 坐标来源使用 event.mouse_x / mouse_y（屏幕坐标，与触发区域无关），
 # 因此无论从 G 键还是面板按钮触发都能正确工作。
@@ -703,12 +742,11 @@ class XQFA_OT_UVSnapMove(bpy.types.Operator):
             self.area.tag_redraw()
 
     def _finish_unwrap(self, context):
-        """确认吸附后触发一次实时展开
+        """确认吸附后跑一次「实时展开」
 
-        做法：临时关闭「启用吸附」→ 执行一次原生 0 单位移动 → 恢复开关。
-        0 位移本身不会移动任何 UV，只能靠原生 transform 内部的实时展开
-        解算器产生变化；若这次原生调用没能改变 UV，再退回调用原生解算器
-        bpy.ops.uv.unwrap()，确保展开一定发生。
+        依次尝试两个空转入口（uv.move_on_axis → 原生 0 单位移动），
+        位移都是 0，不会移动任何 UV，UV 只会因实时展开解算而改变，
+        据此判断这一次是否真的解算成功，否则继续试下一个入口。
 
         仅在 UV 编辑器开启实时展开、且固定点 ≥2 时执行
         （与 Blender 手册的实时展开前提一致：固定两个及以上 UV 才有意义）。
@@ -725,48 +763,19 @@ class XQFA_OT_UVSnapMove(bpy.types.Operator):
 
         before = _loop_uv_records(bm, uv_layer, None)
 
-        # 1) 临时关闭「启用吸附」，让后续走原生路径
-        scene = self.scene
-        was_enabled = scene.xqfa_uv_snap_enabled
-        scene.xqfa_uv_snap_enabled = False
-
-        # 2) 原生移动 0 个单位
-        resolved = False
-        try:
-            with context.temp_override(
-                window=self.window, area=self.area, region=self.region,
-                scene=self.scene, view_layer=self.view_layer,
+        with context.temp_override(
+            window=self.window, area=self.area, region=self.region,
+            scene=self.scene, view_layer=self.view_layer,
+        ):
+            for trigger in (
+                _trigger_live_unwrap_move_on_axis,
+                _trigger_live_unwrap_translate,
             ):
-                result = bpy.ops.transform.translate(value=(0.0, 0.0, 0.0))
-            resolved = 'FINISHED' in result
-        except Exception:
-            resolved = False
-        finally:
-            # 3) 恢复「启用吸附」
-            scene.xqfa_uv_snap_enabled = was_enabled
-
-        # 位移为 0 时 UV 只会因解算器而改变，据此判断原生解算是否真的跑了
-        if resolved:
-            bm2 = bmesh.from_edit_mesh(obj.data)
-            uv2 = bm2.loops.layers.uv.active
-            resolved = uv2 is not None and _loop_uv_records(bm2, uv2, None) != before
-
-        if not resolved:
-            self._run_unwrap(context)
-
-    def _run_unwrap(self, context):
-        """在正确的上下文里调用 UV 编辑器的「实时展开」解算器"""
-        try:
-            with context.temp_override(
-                window=self.window,
-                area=self.area,
-                region=self.region,
-                scene=self.scene,
-                view_layer=self.view_layer,
-            ):
-                bpy.ops.uv.unwrap()
-        except Exception:
-            pass
+                if trigger() and _uv_records_changed(obj, before):
+                    bmesh.update_edit_mesh(obj.data)
+                    if self.area is not None:
+                        self.area.tag_redraw()
+                    break
 
     def _restore(self):
         """取消：还原整网格 UV 到进入 modal 时的状态"""

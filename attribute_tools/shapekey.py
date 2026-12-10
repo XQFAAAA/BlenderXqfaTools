@@ -95,19 +95,67 @@ class DATA_PT_shape_key_tools(bpy.types.Panel):
         col.operator(O_ShapeKeysRenameByCSV.bl_idname, text=O_ShapeKeysRenameByCSV.bl_label, icon="PLAY")
 
 
+        self._draw_pair_record(context)
         self._draw_mappings(context)
+
+    def _draw_pair_record(self, context):
+        """映射形态键：左右两列列出源/目标物体的形态键，对齐锁定后记录到映射"""
+        scene = context.scene
+        layout = self.layout
+        layout.separator()
+        box = layout.box()
+        box.label(text="映射形态键", icon="SHAPEKEY_DATA")
+
+        col = box.column(align=True)
+        col.prop(scene, "sk_map_source_mesh", text="源物体", icon="MESH_DATA")
+        col.prop(scene, "sk_map_target_mesh", text="目标物体", icon="MESH_DATA")
+
+        # 绘制中禁止写场景数据：形态键集合或排序列不同步时延迟处理
+        if _map_rows_out_of_sync(scene) or _map_row_names_stale(scene):
+            _request_map_rows_sync(scene)
+
+        for label, obj in (("源", scene.sk_map_source_mesh), ("目标", scene.sk_map_target_mesh)):
+            if obj is None:
+                continue
+            if obj.type != 'MESH':
+                box.label(text=f"{label}物体不是网格类型", icon="ERROR")
+            elif not obj.data.shape_keys:
+                box.label(text=f"{label}物体没有形态键: {obj.name}", icon="ERROR")
+
+        if len(scene.sk_map_rows) > 0:
+            box.template_list(
+                "SKShapeKeyMapList",
+                "sk_map_rows",
+                scene,
+                "sk_map_rows",
+                scene,
+                "sk_map_list_active",
+                rows=6,
+            )
+            box.operator(O_ShapeKeyMapAlign.bl_idname, text=O_ShapeKeyMapAlign.bl_label, icon="ARROW_LEFTRIGHT")
+        else:
+            box.label(text="选择有形态键的源/目标物体后显示列表", icon="INFO")
+
+        box.prop(scene, "sk_map_record", text="")
+        row = box.row(align=True)
+        row.operator(O_ShapeKeyMapRecordLocked.bl_idname, text=O_ShapeKeyMapRecordLocked.bl_label, icon="SHAPEKEY_DATA")
+        row.operator(O_ShapeKeyMapRestoreLocks.bl_idname, text=O_ShapeKeyMapRestoreLocks.bl_label, icon="IMPORT")
 
     def _draw_mappings(self, context):
         scene = context.scene
         mappings = getattr(scene, 'xqfa_shape_key_mappings', None)
         if mappings is None:
             return
-        if len(mappings) == 0:
-            return
         layout = self.layout
         layout.separator()
         box = layout.box()
-        box.label(text="映射记录", icon="COLLAPSEMENU")
+        row = box.row(align=True)
+        row.label(text="映射记录", icon="COLLAPSEMENU")
+        row.separator(factor=1.0)
+        row.operator(O_ShapeKeyMappingAdd.bl_idname, text=O_ShapeKeyMappingAdd.bl_label, icon="ADD")
+        if len(mappings) == 0:
+            box.label(text="暂无映射记录", icon="INFO")
+            return
         for idx, item in enumerate(mappings):
             row = box.row(align=True)
             icon = "TRIA_DOWN" if item.expanded else "TRIA_RIGHT"
@@ -444,6 +492,13 @@ class O_ShapeKeyMappingRemove(bpy.types.Operator):
         if self.index < 0 or self.index >= len(mappings):
             return {'CANCELLED'}
         mappings.remove(self.index)
+        # 移除后修正下拉列表选中项，避免选中索引越界
+        try:
+            selected = int(scene.sk_map_record)
+        except (TypeError, ValueError):
+            selected = 0
+        if selected >= len(mappings):
+            scene.sk_map_record = str(max(0, len(mappings) - 1))
         return {'FINISHED'}
 
 
@@ -610,6 +665,432 @@ class O_ShapeKeyMappingReorder(bpy.types.Operator):
             'original_total': len(original_names),
             'order_total': len(desired_order),
         }
+
+
+def _sk_mapping_record_items(self, context):
+    """映射记录下拉列表候选项（标识符为记录索引，空列表时给出占位项）"""
+    mappings = getattr(self, 'xqfa_shape_key_mappings', None)
+    if not mappings:
+        return [("0", "（无映射记录）", "请先新建映射记录，或用匹配重命名/CSV 重命名生成", 'ERROR', 0)]
+    return [
+        (str(idx), item.label or f"映射 {idx + 1}", f"{len(item.pairs)} 项", 'COLLAPSEMENU', idx)
+        for idx, item in enumerate(mappings)
+    ]
+
+
+class XqfaShapeKeyMapRow(bpy.types.PropertyGroup):
+    # UIList 的名称排序/过滤依赖名为 name 的属性
+    name: bpy.props.StringProperty(name="名称")
+    index: bpy.props.IntProperty(default=0)
+    left_name: bpy.props.StringProperty(name="源形态键")
+    right_name: bpy.props.StringProperty(name="目标形态键")
+    locked: bpy.props.BoolProperty(name="锁定", default=False)
+
+
+class SKShapeKeyMapList(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname):
+        scene = context.scene
+        src_name = _object_active_key_name(getattr(scene, 'sk_map_source_mesh', None))
+        tgt_name = _object_active_key_name(getattr(scene, 'sk_map_target_mesh', None))
+
+        row = layout.row(align=True)
+        row.alert = bool(item.locked)
+
+        # 外围左侧：同时设置左右两列的活动行
+        both_active = bool(item.left_name and item.left_name == src_name
+                           and item.right_name and item.right_name == tgt_name)
+        sync = row.operator(
+            O_ShapeKeyMapSyncRow.bl_idname,
+            text="",
+            icon='RADIOBUT_ON' if both_active else 'RADIOBUT_OFF',
+        )
+        sync.index = item.index
+
+        if item.locked:
+            row.label(text="", icon='LOCKED')
+
+        left = row.operator(
+            O_ShapeKeyMapSelectSide.bl_idname,
+            text=item.left_name or "—",
+            depress=bool(item.left_name and item.left_name == src_name),
+        )
+        left.index = item.index
+        left.side = 'LEFT'
+
+        right = row.operator(
+            O_ShapeKeyMapSelectSide.bl_idname,
+            text=item.right_name or "—",
+            depress=bool(item.right_name and item.right_name == tgt_name),
+        )
+        right.index = item.index
+        right.side = 'RIGHT'
+
+
+def _shape_key_names(obj):
+    """返回物体的形态键名称列表（无形态键时为空列表）"""
+    if obj is None or obj.type != 'MESH' or not obj.data.shape_keys:
+        return []
+    return [sk.name for sk in obj.data.shape_keys.key_blocks]
+
+
+def _object_active_key_name(obj):
+    """物体当前活动形态键的名称（无则空字符串）"""
+    if obj is None or obj.type != 'MESH' or not obj.data.shape_keys:
+        return ""
+    active = obj.active_shape_key
+    return active.name if active is not None else ""
+
+
+def _current_row_for_side(scene, side):
+    """物体当前活动形态键在对应列中的行号，找不到返回 -1"""
+    rows = getattr(scene, 'sk_map_rows', None)
+    if not rows:
+        return -1
+    if side == 'LEFT':
+        name = _object_active_key_name(getattr(scene, 'sk_map_source_mesh', None))
+        attr = 'left_name'
+    else:
+        name = _object_active_key_name(getattr(scene, 'sk_map_target_mesh', None))
+        attr = 'right_name'
+    if not name:
+        return -1
+    for i, row in enumerate(rows):
+        if getattr(row, attr) == name:
+            return i
+    return -1
+
+
+def _set_active_key(obj, name):
+    """把指定形态键设为物体的活动形态键"""
+    if not name or obj is None or obj.type != 'MESH' or not obj.data.shape_keys:
+        return
+    key_index = obj.data.shape_keys.key_blocks.find(name)
+    if key_index != -1 and obj.active_shape_key_index != key_index:
+        obj.active_shape_key_index = key_index
+
+
+def _rebuild_map_rows(scene, preserve=True):
+    """按当前源/目标物体重建两列形态键行
+
+    preserve 为真（形态键增删）时保留仍然有效的配对与锁定：
+    左右名称都还存在则配对随左侧键一起保留，键被删除的锁定才丢弃。
+    preserve 为假（切换物体）时全部重置。
+    """
+    left_names = _shape_key_names(getattr(scene, 'sk_map_source_mesh', None))
+    right_names = _shape_key_names(getattr(scene, 'sk_map_target_mesh', None))
+    left_set = set(left_names)
+    right_set = set(right_names)
+    rows = scene.sk_map_rows
+
+    carried = {}
+    if preserve:
+        used_right = set()
+        for row in rows:
+            if (row.left_name in left_set and row.right_name in right_set
+                    and row.left_name not in carried and row.right_name not in used_right):
+                carried[row.left_name] = (row.right_name, row.locked)
+                used_right.add(row.right_name)
+
+    # 未被配对保留的右列键，按物体顺序补到空位
+    remaining = [name for name in right_names if name not in {r for r, _ in carried.values()}]
+
+    rows.clear()
+    for i in range(max(len(left_names), len(right_names))):
+        row = rows.add()
+        row.index = i
+        row.left_name = left_names[i] if i < len(left_names) else ""
+        if row.left_name in carried:
+            row.right_name, row.locked = carried[row.left_name]
+        else:
+            row.right_name = ""
+            row.locked = False
+
+    slot = 0
+    for row in rows:
+        if row.right_name:
+            continue
+        if slot >= len(remaining):
+            break
+        row.right_name = remaining[slot]
+        slot += 1
+
+    _refresh_row_names(scene)
+    if preserve:
+        scene.sk_map_list_active = max(0, min(scene.sk_map_list_active, len(rows) - 1))
+    else:
+        scene.sk_map_list_active = 0
+
+
+def _refresh_row_names(scene):
+    """同步行的排序列（UIList 按 name 属性排序/过滤）"""
+    for row in scene.sk_map_rows:
+        row.name = row.left_name or row.right_name
+
+
+def _on_map_object_changed(self, context):
+    _rebuild_map_rows(self, preserve=False)
+
+
+_map_sync_pending = False
+
+
+def _tag_view3d_redraw():
+    try:
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+    except Exception:
+        pass
+
+
+def _request_map_rows_sync(scene):
+    """绘制回调中不能写场景数据，改为在定时器中同步行列表"""
+    global _map_sync_pending
+    if _map_sync_pending:
+        return
+    _map_sync_pending = True
+
+    def _deferred_sync():
+        global _map_sync_pending
+        _map_sync_pending = False
+        try:
+            if _map_rows_out_of_sync(scene):
+                _rebuild_map_rows(scene)
+            else:
+                _refresh_row_names(scene)
+        except Exception:
+            return None
+        _tag_view3d_redraw()
+        return None  # 一次性定时器
+
+    bpy.app.timers.register(_deferred_sync, first_interval=0.0)
+
+
+def _map_row_names_stale(scene):
+    """行的排序列尚未与左右名称同步（如旧存档或对齐后）"""
+    rows = getattr(scene, 'sk_map_rows', None)
+    if not rows:
+        return False
+    return any(row.name != (row.left_name or row.right_name) for row in rows)
+
+
+def _map_rows_out_of_sync(scene):
+    """物体的形态键集合与列表不一致（如外部增删、重命名形态键）"""
+    rows = getattr(scene, 'sk_map_rows', None)
+    if rows is None:
+        return False
+    left = sorted(r.left_name for r in rows if r.left_name)
+    right = sorted(r.right_name for r in rows if r.right_name)
+    return (left != sorted(_shape_key_names(scene.sk_map_source_mesh))
+            or right != sorted(_shape_key_names(scene.sk_map_target_mesh)))
+
+
+class O_ShapeKeyMappingAdd(bpy.types.Operator):
+    bl_idname = "xqfa.shape_key_mapping_add"
+    bl_label = "新建空映射"
+    bl_description = "新建一条空的映射记录并选中它"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        scene = context.scene
+        mappings = getattr(scene, 'xqfa_shape_key_mappings', None)
+        if mappings is None:
+            self.report({'ERROR'}, "映射记录集合不可用")
+            return {'CANCELLED'}
+
+        item = mappings.add()
+        item.label = f"映射 {len(mappings)}"
+        item.expanded = False
+        scene.sk_map_record = str(len(mappings) - 1)
+
+        self.report({'INFO'}, f"已新建空映射记录「{item.label}」")
+        return {'FINISHED'}
+
+
+class O_ShapeKeyMapSyncRow(bpy.types.Operator):
+    bl_idname = "xqfa.shape_key_map_sync_row"
+    bl_label = "同步活动行"
+    bl_description = "同时把左右两列的活动行设置为本行"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        scene = context.scene
+        rows = getattr(scene, 'sk_map_rows', None)
+        if not rows or not (0 <= self.index < len(rows)):
+            return {'CANCELLED'}
+        row = rows[self.index]
+        _set_active_key(getattr(scene, 'sk_map_source_mesh', None), row.left_name)
+        _set_active_key(getattr(scene, 'sk_map_target_mesh', None), row.right_name)
+        scene.sk_map_list_active = self.index
+        return {'FINISHED'}
+
+
+class O_ShapeKeyMapSelectSide(bpy.types.Operator):
+    bl_idname = "xqfa.shape_key_map_select_side"
+    bl_label = "选择活动行"
+    bl_description = "把该行的形态键设为对应物体的活动形态键"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    index: bpy.props.IntProperty()
+    side: bpy.props.EnumProperty(
+        name="列",
+        items=[
+            ("LEFT", "左", "左列（源物体）"),
+            ("RIGHT", "右", "右列（目标物体）"),
+        ],
+        default="LEFT",
+    )
+
+    def execute(self, context):
+        scene = context.scene
+        rows = getattr(scene, 'sk_map_rows', None)
+        if not rows or not (0 <= self.index < len(rows)):
+            return {'CANCELLED'}
+        row = rows[self.index]
+        if self.side == 'LEFT':
+            _set_active_key(getattr(scene, 'sk_map_source_mesh', None), row.left_name)
+        else:
+            _set_active_key(getattr(scene, 'sk_map_target_mesh', None), row.right_name)
+        scene.sk_map_list_active = self.index
+        return {'FINISHED'}
+
+
+class O_ShapeKeyMapAlign(bpy.types.Operator):
+    bl_idname = "xqfa.shape_key_map_align"
+    bl_label = "对齐"
+    bl_description = ("把右列活动项移动到左列活动行并锁定该行\n"
+                      "右列该行原有项与右列活动项交换位置，其余行与锁定不受影响\n"
+                      "再次对齐同一行会覆盖原有锁定")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        rows = getattr(context.scene, 'sk_map_rows', None)
+        return bool(rows) and len(rows) > 0
+
+    def execute(self, context):
+        scene = context.scene
+        rows = scene.sk_map_rows
+        left_idx = _current_row_for_side(scene, 'LEFT')
+        right_idx = _current_row_for_side(scene, 'RIGHT')
+        left_row = rows[left_idx] if 0 <= left_idx < len(rows) else None
+        right_row = rows[right_idx] if 0 <= right_idx < len(rows) else None
+        if not left_row or not right_row or not left_row.left_name or not right_row.right_name:
+            self.report({'ERROR'}, "请先在左右两列各选中一个形态键")
+            return {'CANCELLED'}
+
+        if left_idx != right_idx:
+            # 交换右列两项，保持其余行与锁定不变
+            left_row.right_name, right_row.right_name = right_row.right_name, left_row.right_name
+            if right_row.locked:
+                right_row.locked = False
+
+        left_row.locked = True
+        _refresh_row_names(scene)
+        scene.sk_map_list_active = left_idx
+        self.report({'INFO'}, f"已对齐并锁定: {left_row.left_name} ↔ {left_row.right_name}")
+        return {'FINISHED'}
+
+
+class O_ShapeKeyMapRecordLocked(bpy.types.Operator):
+    bl_idname = "xqfa.shape_key_map_record_locked"
+    bl_label = "记录"
+    bl_description = "把列表中所有已锁定的行写入所选映射记录"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        rows = getattr(context.scene, 'sk_map_rows', None)
+        return bool(rows) and any(r.locked and r.left_name and r.right_name for r in rows)
+
+    def execute(self, context):
+        scene = context.scene
+        rows = scene.sk_map_rows
+        pairs = [(r.left_name, r.right_name) for r in rows if r.locked and r.left_name and r.right_name]
+        if not pairs:
+            self.report({'ERROR'}, "没有已锁定的映射行，请先对齐")
+            return {'CANCELLED'}
+
+        mappings = getattr(scene, 'xqfa_shape_key_mappings', None)
+        try:
+            index = int(scene.sk_map_record)
+        except (TypeError, ValueError):
+            index = -1
+        if mappings is None or not (0 <= index < len(mappings)):
+            self.report({'ERROR'}, "请先选择有效的映射记录")
+            return {'CANCELLED'}
+
+        item = mappings[index]
+        for left_name, right_name in pairs:
+            pair = item.pairs.add()
+            pair.left_name = left_name
+            pair.right_name = right_name
+            pair.similarity = ""
+        item.active_pair_index = len(item.pairs) - 1
+
+        record_label = item.label or f"映射 {index + 1}"
+        self.report({'INFO'}, f"已向「{record_label}」记录 {len(pairs)} 条锁定映射")
+        return {'FINISHED'}
+
+
+class O_ShapeKeyMapRestoreLocks(bpy.types.Operator):
+    bl_idname = "xqfa.shape_key_map_restore_locks"
+    bl_label = "恢复锁定"
+    bl_description = ("从所选映射记录恢复锁定行：\n"
+                      "按左侧形态键名匹配，把记录中的右侧形态键移动到对应行并锁定\n"
+                      "记录里没有的形态键行会解除锁定，右列顺序仍保持一一对应")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        rows = getattr(scene, 'sk_map_rows', None)
+        mappings = getattr(scene, 'xqfa_shape_key_mappings', None)
+        return bool(rows) and bool(mappings)
+
+    def execute(self, context):
+        scene = context.scene
+        rows = scene.sk_map_rows
+        mappings = getattr(scene, 'xqfa_shape_key_mappings', None)
+        try:
+            index = int(scene.sk_map_record)
+        except (TypeError, ValueError):
+            index = -1
+        if mappings is None or not (0 <= index < len(mappings)):
+            self.report({'ERROR'}, "请先选择有效的映射记录")
+            return {'CANCELLED'}
+
+        left_rows = {row.left_name: row for row in rows if row.left_name}
+        right_names = {row.right_name for row in rows if row.right_name}
+
+        for row in rows:
+            row.locked = False
+
+        applied = 0
+        skipped = 0
+        claimed_right = set()
+        for pair in mappings[index].pairs:
+            row = left_rows.get(pair.left_name)
+            if row is None or pair.right_name not in right_names or pair.right_name in claimed_right:
+                skipped += 1
+                continue
+            claimed_right.add(pair.right_name)
+            target_row = next((r for r in rows if r.right_name == pair.right_name), None)
+            if target_row is not None and target_row != row:
+                row.right_name, target_row.right_name = target_row.right_name, row.right_name
+            row.locked = True
+            applied += 1
+
+        _refresh_row_names(scene)
+        label = mappings[index].label or f"映射 {index + 1}"
+        msg = f"已从「{label}」恢复 {applied} 条锁定"
+        if skipped:
+            msg += f"，跳过 {skipped} 条（形态键不存在或重复）"
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
 
 
 class O_ShapeKeysSortMatch(bpy.types.Operator):
@@ -1486,12 +1967,20 @@ class XQFA_OT_ApplyAsShapekey(bpy.types.Operator):
 classes = (
     XqfaShapeKeyPairItem,
     XqfaShapeKeyMappingItem,
+    XqfaShapeKeyMapRow,
     SKPairList,
+    SKShapeKeyMapList,
     DATA_PT_shape_key_tools,
     O_ShapeKeysMatchRename,
     O_ShapeKeyMappingRemove,
     O_ShapeKeyMappingApply,
     O_ShapeKeyMappingReorder,
+    O_ShapeKeyMappingAdd,
+    O_ShapeKeyMapSyncRow,
+    O_ShapeKeyMapSelectSide,
+    O_ShapeKeyMapAlign,
+    O_ShapeKeyMapRecordLocked,
+    O_ShapeKeyMapRestoreLocks,
     O_ShapeKeysSortMatch,
     O_ShapeKeysRenameByOrder,
     O_ShapeKeysSelectAffectedVertices,
@@ -1519,11 +2008,59 @@ def register():
         poll=XQFA_Utils.is_mesh
     )
 
+    bpy.types.Scene.sk_map_rows = bpy.props.CollectionProperty(
+        type=XqfaShapeKeyMapRow,
+        name="映射形态键行",
+    )
+
+    bpy.types.Scene.sk_map_source_mesh = PointerProperty(
+        description="映射形态键的源物体（左列形态键来源）",
+        type=bpy.types.Object,
+        poll=XQFA_Utils.is_mesh,
+        update=_on_map_object_changed,
+    )
+
+    bpy.types.Scene.sk_map_target_mesh = PointerProperty(
+        description="映射形态键的目标物体（右列形态键来源）",
+        type=bpy.types.Object,
+        poll=XQFA_Utils.is_mesh,
+        update=_on_map_object_changed,
+    )
+
+    bpy.types.Scene.sk_map_list_active = bpy.props.IntProperty(
+        name="列表活动行",
+        default=0,
+        min=0,
+    )
+
+    bpy.types.Scene.sk_map_record = bpy.props.EnumProperty(
+        name="映射记录",
+        description="选择要写入的映射记录",
+        items=_sk_mapping_record_items,
+        default=0,
+    )
+
+
 def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     
     if hasattr(bpy.types.Scene, 'xqfa_shape_key_mappings'):
         del bpy.types.Scene.xqfa_shape_key_mappings
+
+    if hasattr(bpy.types.Scene, 'sk_map_record'):
+        del bpy.types.Scene.sk_map_record
+    if hasattr(bpy.types.Scene, 'sk_map_list_active'):
+        del bpy.types.Scene.sk_map_list_active
+    # 清理旧版本遗留属性
+    for legacy in ('sk_map_right_active', 'sk_map_left_active'):
+        if hasattr(bpy.types.Scene, legacy):
+            delattr(bpy.types.Scene, legacy)
+    if hasattr(bpy.types.Scene, 'sk_map_target_mesh'):
+        del bpy.types.Scene.sk_map_target_mesh
+    if hasattr(bpy.types.Scene, 'sk_map_source_mesh'):
+        del bpy.types.Scene.sk_map_source_mesh
+    if hasattr(bpy.types.Scene, 'sk_map_rows'):
+        del bpy.types.Scene.sk_map_rows
 
     del bpy.types.Scene.sk_source_mesh

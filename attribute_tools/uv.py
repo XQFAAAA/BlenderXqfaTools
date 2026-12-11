@@ -4,6 +4,7 @@ import bmesh
 import mathutils
 from mathutils import Vector
 import math
+from typing import Dict, List, Optional, Tuple
 
 class DATA_PT_uv_map_tools(bpy.types.Panel):
     bl_label = "UV贴图"
@@ -19,221 +20,181 @@ class DATA_PT_uv_map_tools(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        scene = context.scene
-        
-        # 添加操作按钮
+        obj = context.object
+
+        if obj is not None and obj.type == 'MESH' and obj.data is not None:
+            # 原生式UV贴图列表：行内改名 + 渲染标记，点击行切换活动UV
+            _uv_sync_from_active(context)
+            mesh = obj.data
+            uv_layers = mesh.uv_layers
+
+            row = layout.row()
+            row.template_list(
+                "XQFA_UL_UVMaps", "xqfa_uvmaps",
+                mesh, "uv_layers",
+                uv_layers, "active_index",
+                rows=min(max(len(uv_layers), 2), 5),
+            )
+            side = row.column(align=True)
+            side.operator(O_AddUVMaps.bl_idname, text="", icon='ADD')
+            side.operator(O_RemoveUVMaps.bl_idname, text="", icon='REMOVE')
+
+            selected_meshes = _uv_selected_meshes(context)
+            if len(selected_meshes) > 1:
+                layout.label(text=f"批量同步：{len(selected_meshes)} 个网格物体", icon='OBJECT_DATA')
+        else:
+            layout.label(text="请选择一个网格物体", icon='INFO')
+
+        layout.separator()
         col = layout.column(align=True)
-        row = col.row(align=True)
-        row.prop(scene, "uv_map_target_index", text="")
-        row.operator(O_SetActiveUVMaps.bl_idname, text="", icon="RESTRICT_SELECT_OFF")
-        row.operator(O_SetRenderUVMaps.bl_idname, text="", icon="RESTRICT_RENDER_OFF")
-        row.operator(O_RemoveUVMaps.bl_idname, text="", icon="TRASH")
-        row.operator(O_AddUVMaps.bl_idname, text="", icon="ADD")
-        col.separator()
         col.operator(XQFA_OT_OctahedralUV.bl_idname, icon='UV')
         col.operator(XQFA_OT_ScaleUVIslands.bl_idname, icon='UV_DATA')
         col.operator(XQFA_OT_ProjectUVFromView.bl_idname, icon='UV_DATA')
 
 
+# 原生式UV贴图列表：记录活动网格上一次的活动UV / 渲染UV，
+# 面板绘制时检测变化并按名称批量同步到其他选中网格
+_uv_state: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+
+
+def _uv_selected_meshes(context) -> List[bpy.types.Object]:
+    return [obj for obj in context.selected_objects if obj.type == 'MESH' and obj.data]
+
+
+def _uv_state_of(mesh) -> Tuple[Optional[str], Optional[str]]:
+    return (
+        mesh.uv_layers.active.name if mesh.uv_layers.active else None,
+        next((layer.name for layer in mesh.uv_layers if layer.active_render), None),
+    )
+
+
+def _uv_apply_state(state: Tuple[Optional[str], Optional[str]]) -> None:
+    """按名称把活动UV与渲染UV同步到所有选中网格"""
+    active_name, render_name = state
+    context = bpy.context
+    for obj in _uv_selected_meshes(context):
+        uv_layers = obj.data.uv_layers
+        if active_name in uv_layers and (uv_layers.active is None or uv_layers.active.name != active_name):
+            uv_layers.active = uv_layers[active_name]
+        if render_name in uv_layers and not uv_layers[render_name].active_render:
+            uv_layers[render_name].active_render = True
+    if context.screen:
+        for area in context.screen.areas:
+            area.tag_redraw()
+
+
+def _uv_sync_from_active(context) -> None:
+    """检测活动网格的活动/渲染UV变化，延迟批量同步到其他选中网格"""
+    obj = context.object
+    if obj is None or obj.type != 'MESH' or obj.data is None:
+        return
+    for name in [name for name in _uv_state if name not in bpy.data.meshes]:
+        del _uv_state[name]
+    mesh = obj.data
+    current = _uv_state_of(mesh)
+    previous = _uv_state.get(mesh.name)
+    _uv_state[mesh.name] = current
+    if previous is None or previous == current:
+        return
+    if len(_uv_selected_meshes(context)) <= 1:
+        return
+    bpy.app.timers.register(lambda: _uv_apply_state(current), first_interval=0)
+
+
+class XQFA_UL_UVMaps(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        if self.layout_type not in {'DEFAULT', 'COMPACT'}:
+            return
+        layout.prop(item, "name", text="", emboss=False, icon='GROUP_UVS')
+        layout.prop(
+            item,
+            "active_render",
+            text="",
+            emboss=False,
+            icon='RESTRICT_RENDER_OFF' if item.active_render else 'RESTRICT_RENDER_ON',
+        )
+
+
 class O_AddUVMaps(bpy.types.Operator):
     bl_idname = "xqfa.add_uv_map"
-    bl_label = "添加UV"
-    bl_description = "在顶部添加TEXCOORD.xy格式的UV贴图"
+    bl_label = "新建UV贴图"
+    bl_description = "为所有选中网格新建UV贴图，名称在各物体间唯一，并设为活动UV"
     bl_options = {'REGISTER', 'UNDO'}
 
-    @staticmethod
-    def _prepend_uv_layers(uv_layers, count):
-        """在UV贴图列表顶部添加count个新层，原有层顺序不变向下顺延"""
-        # 快照原有层（名称、渲染状态、UV数据）
-        original = [(l.name, l.active_render, [v.uv.copy() for v in l.data]) for l in uv_layers]
-        active_name = uv_layers.active.name if uv_layers.active else None
-        # 快照当前活动UV的数据，用于填充新增层（新增层内容与活动UV相同）
-        active_data = [v.uv.copy() for v in uv_layers.active.data] if uv_layers.active else None
+    @classmethod
+    def poll(cls, context):
+        return any(obj.type == 'MESH' for obj in context.selected_objects)
 
-        # 1. 删除所有原有层（使列表清空，后续新层自然排在最前）
-        # 必须从后往前按索引删除：list(uv_layers) 取得的层引用在删除后即失效，
-        # 继续用失效引用删除会删错层并抛出 "UV map ... not found"，导致UV层被破坏
-        for i in range(len(uv_layers) - 1, -1, -1):
-            uv_layers.remove(uv_layers[i])
+    def execute(self, context):
+        mesh_objs = _uv_selected_meshes(context)
+        if not mesh_objs:
+            self.report({'WARNING'}, "请先选择网格物体")
+            return {'CANCELLED'}
 
-        # 2. 创建新层并复制活动UV的数据
-        for i in range(count):
-            name = f"TEXCOORD{i}.xy" if i > 0 else "TEXCOORD.xy"
+        # 名称在所有选中物体间去重，保证批量操作后各物体的UV名称一致
+        used_names = {layer.name for obj in mesh_objs for layer in obj.data.uv_layers}
+        name = "UVMap"
+        index = 1
+        while name in used_names:
+            name = f"UVMap.{index:03d}"
+            index += 1
+
+        added = 0
+        for obj in mesh_objs:
+            uv_layers = obj.data.uv_layers
             new_layer = uv_layers.new(name=name)
             if new_layer is None:
-                raise RuntimeError("创建UV贴图失败：可能已达数量上限或网格没有面")
-            if active_data is not None:
-                for li, uv in enumerate(active_data):
-                    new_layer.data[li].uv = uv
-
-        # 3. 按原顺序重建原有层
-        for src_name, src_render, uv_list in original:
-            copied = uv_layers.new(name=src_name)
-            if copied is None:
-                raise RuntimeError("创建UV贴图失败：可能已达数量上限或网格没有面")
-            for li, uv in enumerate(uv_list):
-                copied.data[li].uv = uv
-            copied.active_render = src_render
-
-        # 4. 恢复活动层
-        if active_name and active_name in uv_layers:
-            uv_layers.active = uv_layers[active_name]
-
-    def execute(self, context):
-        scene = context.scene
-        target_index = scene.uv_map_target_index
-        count = target_index + 1
-
-        processed_objects = 0
-        added_maps = 0
-
-        for obj in context.selected_objects:
-            if obj.type != 'MESH':
+                self.report({'WARNING'}, f"物体 {obj.name} 新建UV失败：网格没有面或已达8个UV上限")
                 continue
+            uv_layers.active = new_layer
+            added += 1
 
-            processed_objects += 1
-            uv_layers = obj.data.uv_layers
-            # Blender 每个网格最多 8 个 UV 贴图（MAX_MTFACE 限制）
-            if len(uv_layers) + count > 8:
-                self.report({'WARNING'}, f"物体 {obj.name} 添加UV失败：Blender 每网格最多 8 个UV贴图（当前 {len(uv_layers)} 个，还需 {count} 个）")
-                continue
-            if len(obj.data.loops) == 0:
-                self.report({'WARNING'}, f"物体 {obj.name} 添加UV失败：网格没有面")
-                continue
-            try:
-                self._prepend_uv_layers(uv_layers, count)
-            except RuntimeError as e:
-                self.report({'WARNING'}, f"物体 {obj.name} 添加UV失败：{e}")
-                continue
-            added_maps += count
-
-        # 强制刷新所有区域
         for area in context.screen.areas:
             area.tag_redraw()
         context.view_layer.update()
-        self.report({'INFO'}, f"处理完成: {processed_objects}个物体, 添加{added_maps}个")
-        return {'FINISHED'}
-
-class O_SetActiveUVMaps(bpy.types.Operator):
-    bl_idname = "xqfa.uv_map_set_active"
-    bl_label = "活动"
-    bl_description = "将所有选中物体的活动UV设置为指定索引"
-    
-    def execute(self, context):
-        scene = context.scene
-        target_index = scene.uv_map_target_index
-        
-        processed_objects = 0
-        set_active_count = 0
-        
-        for obj in context.selected_objects:
-            if obj.type != 'MESH':
-                continue
-                
-            processed_objects += 1
-            uv_layers = obj.data.uv_layers
-            
-            if target_index < 0 or target_index >= len(uv_layers):
-                self.report({'WARNING'}, f"物体 {obj.name} 的UV索引 {target_index} 超出范围")
-                continue
-                
-            uv_layers.active = uv_layers[target_index]
-            set_active_count += 1
-        
-        # 强制刷新所有区域
-        for area in context.screen.areas:
-            area.tag_redraw()
-        context.view_layer.update()
-        self.report({'INFO'}, f"处理完成: {processed_objects}个物体, 设置了{set_active_count}个活动UV")
-        return {'FINISHED'}
-
-class O_SetRenderUVMaps(bpy.types.Operator):
-    bl_idname = "xqfa.uv_map_set_render"
-    bl_label = "渲染"
-    bl_description = "将所有选中物体的渲染UV设置为指定索引"
-    
-    def execute(self, context):
-        scene = context.scene
-        target_index = scene.uv_map_target_index
-        
-        processed_objects = 0
-        set_render_count = 0
-        
-        for obj in context.selected_objects:
-            if obj.type != 'MESH':
-                continue
-                
-            processed_objects += 1
-            uv_layers = obj.data.uv_layers
-            
-            if target_index < 0 or target_index >= len(uv_layers):
-                self.report({'WARNING'}, f"物体 {obj.name} 的UV索引 {target_index} 超出范围")
-                continue
-                
-            uv_layers[target_index].active_render = True
-            # 确保其他UV层不激活渲染
-            for i, uv_layer in enumerate(uv_layers):
-                if i != target_index:
-                    uv_layer.active_render = False
-            set_render_count += 1
-        
-        # 强制刷新所有区域
-        for area in context.screen.areas:
-            area.tag_redraw()
-        context.view_layer.update()
-        self.report({'INFO'}, f"处理完成: {processed_objects}个物体, 设置了{set_render_count}个渲染UV")
-        return {'FINISHED'}
+        self.report({'INFO'}, f"已为 {added}/{len(mesh_objs)} 个物体新建UV贴图 {name}")
+        return {'FINISHED'} if added else {'CANCELLED'}
 
 class O_RemoveUVMaps(bpy.types.Operator):
     bl_idname = "xqfa.uv_map_remove"
-    bl_label = "删除"
-    bl_description = "删除指定索引的UV贴图"
+    bl_label = "删除UV贴图"
+    bl_description = "删除所有选中网格中与活动UV同名的UV贴图"
     bl_options = {'REGISTER', 'UNDO'}
-    
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.object
+        return (obj is not None and obj.type == 'MESH'
+                and obj.data is not None and obj.data.uv_layers.active is not None)
+
     def execute(self, context):
-        scene = context.scene
-        target_index = scene.uv_map_target_index
-        
-        processed_objects = 0
-        removed_maps = 0
-        
-        for obj in context.selected_objects:
-            if obj.type != 'MESH':
-                continue
-                
-            processed_objects += 1
+        active_obj = context.active_object
+        if active_obj is None or active_obj.type != 'MESH' or not active_obj.data.uv_layers.active:
+            self.report({'WARNING'}, "没有可删除的活动UV")
+            return {'CANCELLED'}
+
+        name = active_obj.data.uv_layers.active.name
+        removed = 0
+
+        for obj in _uv_selected_meshes(context):
             uv_layers = obj.data.uv_layers
-            
-            if target_index < 0 or target_index >= len(uv_layers):
-                self.report({'WARNING'}, f"物体 {obj.name} 的UV索引 {target_index} 超出范围")
+            if name not in uv_layers:
                 continue
+            uv_layers.remove(uv_layers[name])
+            removed += 1
 
-            # 检查要删除的层是否是活动层
-            target_is_active = (uv_layers.active == uv_layers[target_index])
+            # 确保删除后仍有活动UV和渲染UV
+            if len(uv_layers) > 0 and uv_layers.active is None:
+                uv_layers.active = uv_layers[0]
+            if len(uv_layers) > 0 and not any(layer.active_render for layer in uv_layers):
+                uv_layers[0].active_render = True
 
-            # 记录当前活动层索引（用于重新设置）
-            current_active_index = uv_layers[:].index(uv_layers.active) if uv_layers.active else -1
-            
-            # 删除指定索引的UV贴图
-            uv_layer_to_remove = uv_layers[target_index]
-            uv_layers.remove(uv_layer_to_remove)
-            removed_maps += 1
-            
-            # 确保活动UV和渲染UV有效
-            if len(uv_layers) > 0 and target_is_active:
-                new_active_index = min(current_active_index, len(uv_layers) - 1)
-                if new_active_index >= 0:
-                    uv_layers.active = uv_layers[new_active_index]
-                else:
-                    uv_layers.active = uv_layers[0]
-
-        
         # 强制刷新所有区域
         for area in context.screen.areas:
             area.tag_redraw()
         context.view_layer.update()
-        self.report({'INFO'}, f"处理完成: {processed_objects}个物体, 删除了{removed_maps}个UV贴图")
-        return {'FINISHED'}
+        self.report({'INFO'}, f"已删除 {removed} 个UV贴图（{name}）")
+        return {'FINISHED'} if removed else {'CANCELLED'}
 
 class XQFA_OT_ProjectUVFromView(bpy.types.Operator):
     """将选中物体的活动UV设为TEXCOORD3.xy并按当前视角投影"""
@@ -798,9 +759,8 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
 
 classes = (
     DATA_PT_uv_map_tools,
+    XQFA_UL_UVMaps,
     O_AddUVMaps,
-    O_SetActiveUVMaps,
-    O_SetRenderUVMaps,
     O_RemoveUVMaps,
     XQFA_OT_OctahedralUV,
     XQFA_OT_ScaleUVIslands,
@@ -811,17 +771,6 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
 
-    # 添加场景属性用于存储目标UV索引
-    bpy.types.Scene.uv_map_target_index = bpy.props.IntProperty(
-        name="目标UV索引",
-        description="要设置的活动/渲染UV的索引",
-        default=0,
-        min=0,
-        max=31
-    )
-
 def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
-    
-    del bpy.types.Scene.uv_map_target_index

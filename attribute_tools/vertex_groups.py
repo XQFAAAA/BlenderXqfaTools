@@ -109,30 +109,57 @@ class DATA_PT_vertex_group_tools(bpy.types.Panel):
         layout = self.layout
         layout.separator()
         box = layout.box()
-        box.label(text="权重传递（Robust）", icon="MOD_VERTEX_WEIGHT")
+
+        header = box.row(align=True)
+        header.label(text="权重传递（Robust）", icon="MOD_VERTEX_WEIGHT")
+        if len(props.results):
+            header.operator(XQFA_OT_ClearWeightTransferResults.bl_idname, text="", icon="TRASH")
+
+        # 集合选择 + 网格物体数量（与执行时的 all_objects 口径一致）
         col = box.column(align=True)
-        col.prop(props, "source_collection")
-        col.prop(props, "target_collection")
+        for prop_name, label_text in (("source_collection", "源集合"), ("target_collection", "目标集合")):
+            collection = getattr(props, prop_name)
+            count = _wt_collection_mesh_count(collection)
+            split = col.split(factor=0.35, align=True)
+            left = split.column(align=True)
+            left.label(text=f"{label_text} {count}" if collection else label_text)
+            right = split.column(align=True)
+            right.alert = bool(collection) and count == 0
+            right.prop(props, prop_name, text="")
 
-        if not hasattr(context.scene, "robust_weight_transfer_settings"):
-            col = box.column(align=True)
-            col.label(text="未检测到 Robust Weight Transfer", icon="ERROR")
-            col.label(text="请启用该插件并安装依赖")
-            return
+        if props.source_collection and props.source_collection == props.target_collection:
+            warn = box.row()
+            warn.alert = True
+            warn.label(text="源集合与目标集合不能相同", icon="ERROR")
 
-        row = box.row()
-        row.scale_y = 1.4
-        row.operator(
-            XQFA_OT_MatchWeightTransfer.bl_idname,
-            text=XQFA_OT_MatchWeightTransfer.bl_label,
-            icon="MOD_VERTEX_WEIGHT",
-        )
+        robust_ready = hasattr(context.scene, "robust_weight_transfer_settings")
+        if not robust_ready:
+            warn = box.row()
+            warn.alert = True
+            warn.label(text="未检测到 Robust Weight Transfer 插件或依赖", icon="ERROR")
+        else:
+            row = box.row()
+            row.scale_y = 1.4
+            row.operator(
+                XQFA_OT_MatchWeightTransfer.bl_idname,
+                text=XQFA_OT_MatchWeightTransfer.bl_label,
+                icon="MOD_VERTEX_WEIGHT",
+            )
 
-        if props.last_result:
-            result_box = box.box()
-            result_box.label(text="匹配结果", icon="INFO")
-            for line in props.last_result.split("\n")[:24]:
-                result_box.label(text=line)
+        if len(props.results):
+            ok_count = sum(1 for item in props.results if item.success)
+            summary = box.row(align=True)
+            summary.label(
+                text=f"匹配结果：成功 {ok_count} · 失败 {len(props.results) - ok_count}",
+                icon="INFO",
+            )
+            box.template_list(
+                "XQFA_UL_WeightTransferResults", "",
+                props, "results",
+                props, "active_result_index",
+                item_dyntip_propname="message",
+                rows=min(len(props.results), 5),
+            )
 
     def _draw_mappings(self, context):
         scene = context.scene
@@ -1128,6 +1155,13 @@ _WT_SAMPLE_LIMIT = 1200         # 每个目标物体用于打分的采样顶点�
 _WT_SOURCE_POINT_LIMIT = 60000  # 源物体建 KDTree 的采样顶点上限
 
 
+class XQFAWeightTransferResultItem(bpy.types.PropertyGroup):
+    target_name: bpy.props.StringProperty(name="目标")
+    source_name: bpy.props.StringProperty(name="源")
+    message: bpy.props.StringProperty(name="说明")
+    success: bpy.props.BoolProperty(name="成功", default=False)
+
+
 class XQFAWeightTransferSettings(bpy.types.PropertyGroup):
     source_collection: bpy.props.PointerProperty(
         name="源集合",
@@ -1139,7 +1173,42 @@ class XQFAWeightTransferSettings(bpy.types.PropertyGroup):
         description="接收权重的物体所在的集合，每个物体会自动匹配源集合中最贴近的物体",
         type=bpy.types.Collection,
     )
-    last_result: bpy.props.StringProperty(default="")
+    results: bpy.props.CollectionProperty(type=XQFAWeightTransferResultItem)
+    active_result_index: bpy.props.IntProperty(default=0)
+
+
+class XQFA_UL_WeightTransferResults(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname):
+        if self.layout_type not in {'DEFAULT', 'COMPACT'}:
+            return
+        row = layout.row(align=True)
+        row.label(
+            text=item.target_name,
+            icon="CHECKMARK" if item.success else "CANCEL",
+        )
+        right = row.row(align=True)
+        right.alignment = 'RIGHT'
+        right.label(text=item.source_name if item.success else item.message)
+
+
+class XQFA_OT_ClearWeightTransferResults(bpy.types.Operator):
+    bl_idname = "xqfa.clear_weight_transfer_results"
+    bl_label = "清空匹配结果"
+    bl_description = "清空上一次权重传递的匹配结果"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        props = getattr(context.scene, 'xqfa_weight_transfer', None)
+        if props is None:
+            return {'CANCELLED'}
+        props.results.clear()
+        return {'FINISHED'}
+
+
+def _wt_collection_mesh_count(collection) -> int:
+    if collection is None:
+        return 0
+    return sum(1 for obj in collection.all_objects if obj.type == 'MESH')
 
 
 def _wt_world_points(obj, depsgraph, limit):
@@ -1193,6 +1262,20 @@ def _wt_source_hint(robust_settings, source):
     return None
 
 
+def _wt_record_result(props, target_name, source_name, message, success) -> str:
+    """记录单条匹配结果，返回用于控制台输出的整行文本。"""
+    item = props.results.add()
+    item.target_name = target_name
+    item.source_name = source_name
+    item.message = message
+    item.success = success
+    if success:
+        return f"{target_name}  ←  {source_name}"
+    if source_name:
+        return f"{target_name}  ×  {source_name}：{message}"
+    return f"{target_name}  ×  {message}"
+
+
 class XQFA_OT_MatchWeightTransfer(bpy.types.Operator):
     bl_idname = "xqfa.match_weight_transfer"
     bl_label = "匹配并传递权重"
@@ -1244,6 +1327,7 @@ class XQFA_OT_MatchWeightTransfer(bpy.types.Operator):
         robust.apply_to_selected = False
 
         view_layer_objects = context.view_layer.objects
+        props.results.clear()
         result_lines = []
         ok_count = 0
         fail_count = 0
@@ -1251,17 +1335,17 @@ class XQFA_OT_MatchWeightTransfer(bpy.types.Operator):
         for target in targets:
             if target.name not in view_layer_objects:
                 fail_count += 1
-                result_lines.append(f"{target.name}  ×  不在当前视图层")
+                result_lines.append(_wt_record_result(props, target.name, "", "不在当前视图层", False))
                 continue
             if target.hide_get():
                 fail_count += 1
-                result_lines.append(f"{target.name}  ×  物体已隐藏")
+                result_lines.append(_wt_record_result(props, target.name, "", "物体已隐藏", False))
                 continue
 
             target_points, target_diag = _wt_world_points(target, depsgraph, _WT_SAMPLE_LIMIT)
             if not target_points:
                 fail_count += 1
-                result_lines.append(f"{target.name}  ×  没有顶点")
+                result_lines.append(_wt_record_result(props, target.name, "", "没有顶点", False))
                 continue
 
             best_obj = None
@@ -1275,13 +1359,13 @@ class XQFA_OT_MatchWeightTransfer(bpy.types.Operator):
                     best_score = score
             if best_obj is None:
                 fail_count += 1
-                result_lines.append(f"{target.name}  ×  无可匹配的源物体")
+                result_lines.append(_wt_record_result(props, target.name, "", "无可匹配的源物体", False))
                 continue
 
             hint = _wt_source_hint(robust, best_obj)
             if hint:
                 fail_count += 1
-                result_lines.append(f"{target.name}  ×  {best_obj.name}：{hint}")
+                result_lines.append(_wt_record_result(props, target.name, best_obj.name, hint, False))
                 continue
 
             robust.source_object = best_obj
@@ -1290,25 +1374,27 @@ class XQFA_OT_MatchWeightTransfer(bpy.types.Operator):
                 status = bpy.ops.object.skin_weight_transfer()
             except RuntimeError as ex:
                 fail_count += 1
-                result_lines.append(f"{target.name}  ×  {best_obj.name}：{ex}")
+                result_lines.append(_wt_record_result(props, target.name, best_obj.name, str(ex), False))
                 continue
 
             if 'FINISHED' in status:
                 ok_count += 1
-                result_lines.append(f"{target.name}  ←  {best_obj.name}")
+                result_lines.append(_wt_record_result(props, target.name, best_obj.name, "", True))
             else:
                 fail_count += 1
-                result_lines.append(f"{target.name}  ×  {best_obj.name}：传递被取消")
+                result_lines.append(_wt_record_result(props, target.name, best_obj.name, "传递被取消", False))
 
-        props.last_result = "\n".join(result_lines)
-        print("[XQFA 权重传递]\n" + props.last_result)
+        print("[XQFA 权重传递]\n" + "\n".join(result_lines))
         self.report({'INFO'}, f"权重传递结束：成功 {ok_count} 个，失败 {fail_count} 个")
         return {'FINISHED'} if ok_count else {'CANCELLED'}
 
 
 classes = (
     DATA_PT_vertex_group_tools,
+    XQFAWeightTransferResultItem,
     XQFAWeightTransferSettings,
+    XQFA_UL_WeightTransferResults,
+    XQFA_OT_ClearWeightTransferResults,
     XQFA_OT_MatchWeightTransfer,
     XqfaVertexGroupPairItem,
     XqfaVertexGroupMappingItem,

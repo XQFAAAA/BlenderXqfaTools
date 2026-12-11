@@ -1,6 +1,6 @@
 # type: ignore
 import bpy
-from bpy.props import EnumProperty
+from bpy.props import EnumProperty, FloatProperty
 
 
 # --- 界面面板 ---
@@ -22,6 +22,9 @@ class XQFA_PT_WWMI(bpy.types.Panel):
         col = layout.column()
         col.operator(XQFA_OT_SyncExtractUnpack.bl_idname, icon="UV_SYNC_SELECT")
         col.operator(XQFA_OT_WWAttributePreset.bl_idname, icon="PRESET")
+        col.separator()
+        col.operator(XQFA_OT_MiniPlane.bl_idname, icon="MESH_CUBE")
+        col.operator(XQFA_OT_ConvertCustomNormals.bl_idname, icon='NORMALS_FACE')
 
 
 # --- 算子 (Operators) ---
@@ -548,10 +551,217 @@ class XQFA_OT_WWAttributePreset(bpy.types.Operator):
             color_attrs.render_color_index = [a.name for a in color_attrs].index(target)
 
 
+class XQFA_OT_MiniPlane(bpy.types.Operator):
+    bl_idname = "xqfa.mini_plane"
+    bl_label = "转为空模"
+    bl_description = "创建一个极小的平面网格，并将其分配到两个顶点组中"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    plane_size: FloatProperty(
+        name="平面大小",
+        description="平面的尺寸",
+        default=0.0001,
+        min=0.00001,
+        max=0.001
+    )
+
+    primary_weight: FloatProperty(
+        name="主权重",
+        description="第一个顶点组的权重值",
+        default=0.99,
+        min=0.0,
+        max=1.0
+    )
+
+    secondary_weight: FloatProperty(
+        name="次权重",
+        description="第二个顶点组的权重值",
+        default=0.02,
+        min=0.0,
+        max=1.0
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.selected_objects is not None
+
+    def execute(self, context):
+        # 获取当前选中的物体
+        selected_objects = context.selected_objects
+
+        for obj in selected_objects:
+            # 确保物体是网格类型
+            if obj.type != 'MESH':
+                self.report({'WARNING'}, f"物体 {obj.name} 不是网格类型，已跳过")
+                continue
+
+            # 只选择当前物体
+            bpy.ops.object.mode_set(mode='OBJECT')
+            bpy.ops.object.select_all(action='DESELECT')
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+            bpy.ops.object.mode_set(mode='EDIT')
+
+            # 选择所有顶点并删除
+            bpy.ops.mesh.select_all(action='SELECT')
+            bpy.ops.mesh.delete(type='VERT')
+
+            # 添加平面网格
+            bpy.ops.mesh.primitive_plane_add(size=1, enter_editmode=True)
+
+            # 缩放平面到极小尺寸
+            bpy.ops.transform.resize(value=(self.plane_size, self.plane_size, self.plane_size))
+
+            # 返回对象模式
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+            # 确保至少有两个顶点组
+            if len(obj.vertex_groups) < 2:
+                # 清除现有顶点组
+                for vg in obj.vertex_groups:
+                    obj.vertex_groups.remove(vg)
+
+                # 创建两个新的顶点组
+                vg1 = obj.vertex_groups.new(name="0")
+                vg2 = obj.vertex_groups.new(name="1")
+
+            # 获取顶点组引用
+            vg1 = obj.vertex_groups[0]
+            vg2 = obj.vertex_groups[1]
+
+            # 获取网格数据
+            mesh = obj.data
+            vertices = mesh.vertices
+
+            # 将四个顶点分配到两个顶点组
+            for v in vertices:
+                vg1.add([v.index], self.primary_weight, 'REPLACE')
+                vg2.add([v.index], self.secondary_weight, 'REPLACE')
+
+            self.report({'INFO'},
+                f"已处理物体: {obj.name}\n"
+                f"顶点组1({vg1.name})权重: {self.primary_weight}\n"
+                f"顶点组2({vg2.name})权重: {self.secondary_weight}"
+            )
+
+        return {'FINISHED'}
+
+
+class XQFA_OT_ConvertCustomNormals(bpy.types.Operator):
+    """转化选中物体的自定义法线数据类型"""
+    bl_idname = "xqfa.convert_custom_normals"
+    bl_label = "转化自定义法线"
+    bl_description = "将选中物体的自定义法线数据类型进行转化，通过复制+数据传递修改器实现"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    target_type: bpy.props.EnumProperty(
+        name="目标数据类型",
+        items=[
+            ('FLOAT', "面拐矢量", "转换为浮点矢量类型 (float[3] per corner)"),
+            ('SHORT2', "面拐二维16位整数矢量", "转换为16位整数矢量类型 (short[2] per corner)"),
+        ],
+        default='FLOAT'
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.selected_objects is not None and any(
+            obj.type == 'MESH' for obj in context.selected_objects
+        )
+
+    def invoke(self, context, event):
+        wm = context.window_manager
+        return wm.invoke_props_dialog(self, width=260)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "target_type", expand=True)
+
+    def _get_current_type(self, mesh):
+        """检测当前自定义法线的存储类型，'FLOAT'/'SHORT2'/None"""
+        if not mesh.has_custom_normals:
+            return None
+
+        # 尝试通过 attributes 检测类型
+        # CD_NORMAL (float[3]) 可能暴露为 CORNER 域的 FLOAT_VECTOR 属性
+        for attr in mesh.attributes:
+            if attr.domain == 'CORNER' and attr.data_type == 'FLOAT_VECTOR':
+                # 检查是否是法线相关的属性名
+                if 'normal' in attr.name.lower() or attr.name == '':
+                    # 如果找到 float vector 类型的 corner 属性，可能已为 float 类型
+                    return 'FLOAT'
+        # 默认为 SHORT2 (CD_CUSTOMLOOPNORMAL)
+        return 'SHORT2'
+
+    def execute(self, context):
+        mesh_objects = [obj for obj in context.selected_objects if obj.type == 'MESH']
+
+        if not mesh_objects:
+            self.report({'WARNING'}, "未选中任何网格物体")
+            return {'CANCELLED'}
+
+        processed = 0
+        skipped = 0
+
+        for obj in mesh_objects:
+            mesh = obj.data
+
+            if not mesh.has_custom_normals:
+                continue
+
+            # 检查当前类型，已经是目标类型则跳过
+            current_type = self._get_current_type(mesh)
+            if current_type == self.target_type:
+                skipped += 1
+                continue
+
+            original_name = obj.name
+
+            # 确保在 OBJECT 模式
+            bpy.ops.object.mode_set(mode='OBJECT')
+            bpy.ops.object.select_all(action='DESELECT')
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+
+            # 复制物体 A → B
+            bpy.ops.object.duplicate()
+            obj_b = context.selected_objects[0]
+            obj_b.name = f"{original_name}_temp_normals"
+
+            # 重新选择 A
+            bpy.ops.object.select_all(action='DESELECT')
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+
+            # 清除自定义法向并重新添加（切换数据类型）
+            bpy.ops.mesh.customdata_custom_splitnormals_clear()
+            bpy.ops.mesh.customdata_custom_splitnormals_add()
+
+            # 添加数据传递修改器
+            mod = obj.modifiers.new(name="TransferNormals", type='DATA_TRANSFER')
+            mod.object = obj_b
+            mod.use_loop_data = True
+            mod.data_types_loops = {'CUSTOM_NORMAL'}
+            mod.loop_mapping = 'TOPOLOGY'
+
+            # 应用修改器
+            bpy.ops.object.modifier_apply(modifier=mod.name)
+
+            # 清理临时物体 B
+            bpy.data.objects.remove(obj_b, do_unlink=True)
+
+            processed += 1
+
+        self.report({'INFO'}, f"已处理 {processed} 个物体，跳过 {skipped} 个（已为目标类型）")
+        return {'FINISHED'}
+
+
 classes = (
     XQFA_PT_WWMI,
     XQFA_OT_SyncExtractUnpack,
     XQFA_OT_WWAttributePreset,
+    XQFA_OT_MiniPlane,
+    XQFA_OT_ConvertCustomNormals,
 )
 
 def register():

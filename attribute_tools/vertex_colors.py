@@ -9,6 +9,7 @@ from bpy.props import (StringProperty,
                        EnumProperty,
                        CollectionProperty)
 from bpy.types import PropertyGroup
+from typing import Dict, List, Optional, Tuple
 
 
 ##########################
@@ -30,186 +31,202 @@ class PaletteColorItem(PropertyGroup):
 # Operators
 ##########################
 
-class O_SetActiveColorAttributes(bpy.types.Operator):
-    bl_idname = "xqfa.color_attr_set_active"
-    bl_label = "活动"
-    bl_description = "将所有选中物体的活动颜色属性设置为指定索引（包含所有类型）"
+# 原生式顶点色列表：记录活动网格上一次的活动色 / 渲染色，
+# 面板绘制时检测变化并按名称批量同步到其他选中网格
+_color_state: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+
+
+def _color_selected_meshes(context) -> List[bpy.types.Object]:
+    return [obj for obj in context.selected_objects if obj.type == 'MESH' and obj.data]
+
+
+def _color_state_of(mesh) -> Tuple[Optional[str], Optional[str]]:
+    color_attrs = mesh.color_attributes
+    active_index = color_attrs.active_color_index
+    render_index = color_attrs.render_color_index
+    return (
+        color_attrs[active_index].name if 0 <= active_index < len(color_attrs) else None,
+        color_attrs[render_index].name if 0 <= render_index < len(color_attrs) else None,
+    )
+
+
+def _color_apply_state(state: Tuple[Optional[str], Optional[str]]) -> None:
+    """按名称把活动顶点色与渲染顶点色同步到所有选中网格"""
+    active_name, render_name = state
+    context = bpy.context
+    for obj in _color_selected_meshes(context):
+        color_attrs = obj.data.color_attributes
+        active_index = color_attrs.find(active_name) if active_name else -1
+        if active_index != -1 and color_attrs.active_color_index != active_index:
+            color_attrs.active_color_index = active_index
+        render_index = color_attrs.find(render_name) if render_name else -1
+        if render_index != -1 and color_attrs.render_color_index != render_index:
+            color_attrs.render_color_index = render_index
+    if context.screen:
+        for area in context.screen.areas:
+            area.tag_redraw()
+
+
+def _color_sync_from_active(context) -> None:
+    """检测活动网格的活动/渲染顶点色变化，延迟批量同步到其他选中网格"""
+    obj = context.object
+    if obj is None or obj.type != 'MESH' or obj.data is None:
+        return
+    for name in [name for name in _color_state if name not in bpy.data.meshes]:
+        del _color_state[name]
+    mesh = obj.data
+    current = _color_state_of(mesh)
+    previous = _color_state.get(mesh.name)
+    _color_state[mesh.name] = current
+    if previous is None or previous == current:
+        return
+    if len(_color_selected_meshes(context)) <= 1:
+        return
+    bpy.app.timers.register(lambda: _color_apply_state(current), first_interval=0)
+
+
+class XQFA_UL_ColorAttributes(bpy.types.UIList):
+    _DOMAIN_NAMES = {'POINT': "顶点", 'CORNER': "面角"}
+    _DATA_TYPE_NAMES = {'BYTE_COLOR': "字节颜色", 'FLOAT_COLOR': "浮点颜色"}
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        if self.layout_type not in {'DEFAULT', 'COMPACT'}:
+            return
+        color_attrs = data.color_attributes
+        render_index = color_attrs.render_color_index
+        render_name = color_attrs[render_index].name if 0 <= render_index < len(color_attrs) else None
+        domain_name = self._DOMAIN_NAMES.get(item.domain, item.domain)
+        data_type_name = self._DATA_TYPE_NAMES.get(item.data_type, item.data_type)
+
+        split = layout.split(factor=0.5)
+        split.emboss = 'NONE'
+        split.prop(item, "name", text="", icon='GROUP_VCOL')
+        sub = split.row()
+        sub.alignment = 'RIGHT'
+        sub.active = False
+        sub.label(text=f"{domain_name} - {data_type_name}")
+
+        row = layout.row()
+        row.emboss = 'NONE'
+        op = row.operator(
+            O_SetRenderColorAttribute.bl_idname,
+            text="",
+            icon='RESTRICT_RENDER_OFF' if item.name == render_name else 'RESTRICT_RENDER_ON',
+        )
+        op.layer_name = item.name
+
+
+class O_AddColorAttribute(bpy.types.Operator):
+    bl_idname = "xqfa.color_attr_add"
+    bl_label = "新建顶点色"
+    bl_description = "为所有选中网格新建顶点色层（字节颜色 / 面角），名称在各物体间唯一，并设为活动层"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return any(obj.type == 'MESH' for obj in context.selected_objects)
 
     def execute(self, context):
-        scene = context.scene
-        target_index = scene.color_attr_target_index
+        mesh_objs = _color_selected_meshes(context)
+        if not mesh_objs:
+            self.report({'WARNING'}, "请先选择网格物体")
+            return {'CANCELLED'}
 
-        processed_objects = 0
-        set_active_count = 0
+        # 名称在所有选中物体间去重，保证批量操作后各物体的层名一致
+        used_names = {attr.name for obj in mesh_objs for attr in obj.data.color_attributes}
+        name = "Color"
+        index = 1
+        while name in used_names:
+            name = f"Color.{index:03d}"
+            index += 1
 
-        for obj in context.selected_objects:
-            if obj.type != 'MESH':
-                continue
-            processed_objects += 1
+        added = 0
+        for obj in mesh_objs:
             color_attrs = obj.data.color_attributes
-            if target_index < 0 or target_index >= len(color_attrs):
-                self.report({'WARNING'}, f"物体 {obj.name} 的颜色属性索引 {target_index} 超出范围")
+            new_attr = color_attrs.new(name=name, type='BYTE_COLOR', domain='CORNER')
+            if new_attr is None:
+                self.report({'WARNING'}, f"物体 {obj.name} 新建顶点色失败")
                 continue
-            color_attrs.active_color_index = target_index
-            set_active_count += 1
+            color_attrs.active_color_index = color_attrs.find(name)
+            added += 1
 
         for area in context.screen.areas:
             area.tag_redraw()
-        self.report({'INFO'}, f"完成: {processed_objects}个物体, 设置了{set_active_count}个活动颜色属性")
-        return {'FINISHED'}
+        context.view_layer.update()
+        self.report({'INFO'}, f"已为 {added}/{len(mesh_objs)} 个物体新建顶点色 {name}")
+        return {'FINISHED'} if added else {'CANCELLED'}
 
 
-class O_SetRenderColorAttributes(bpy.types.Operator):
-    bl_idname = "xqfa.color_attr_set_render"
-    bl_label = "渲染"
-    bl_description = "将所有选中物体的渲染顶点色层设置为指定索引"
-
-    def execute(self, context):
-        scene = context.scene
-        target_index = scene.color_attr_target_index
-
-        processed_objects = 0
-        set_render_count = 0
-
-        for obj in context.selected_objects:
-            if obj.type != 'MESH':
-                continue
-            processed_objects += 1
-            color_attrs = obj.data.color_attributes
-            if target_index < 0 or target_index >= len(color_attrs):
-                self.report({'WARNING'}, f"物体 {obj.name} 的顶点色索引 {target_index} 超出范围")
-                continue
-            color_attrs.render_color_index = target_index
-            set_render_count += 1
-
-        for area in context.screen.areas:
-            area.tag_redraw()
-        self.report({'INFO'}, f"处理完成: {processed_objects}个物体, 设置了{set_render_count}个渲染顶点色层")
-        return {'FINISHED'}
-
-
-class O_RemoveColorAttributes(bpy.types.Operator):
+class O_RemoveColorAttribute(bpy.types.Operator):
     bl_idname = "xqfa.color_attr_remove"
-    bl_label = "删除"
-    bl_description = "删除指定索引的顶点色层 (支持所有颜色属性类型)"
+    bl_label = "删除顶点色"
+    bl_description = "删除所有选中网格中与活动顶点色同名的层"
     bl_options = {'REGISTER', 'UNDO'}
 
+    @classmethod
+    def poll(cls, context):
+        obj = context.object
+        return (obj is not None and obj.type == 'MESH' and obj.data is not None
+                and 0 <= obj.data.color_attributes.active_color_index < len(obj.data.color_attributes))
+
     def execute(self, context):
-        scene = context.scene
-        target_index = scene.color_attr_target_index
+        active_obj = context.active_object
+        if active_obj is None or active_obj.type != 'MESH':
+            self.report({'WARNING'}, "没有可删除的活动顶点色")
+            return {'CANCELLED'}
 
-        processed_objects = 0
-        removed_colors = 0
+        active_attrs = active_obj.data.color_attributes
+        active_index = active_attrs.active_color_index
+        if not (0 <= active_index < len(active_attrs)):
+            self.report({'WARNING'}, "没有可删除的活动顶点色")
+            return {'CANCELLED'}
+        name = active_attrs[active_index].name
 
-        for obj in context.selected_objects:
-            if obj.type != 'MESH':
-                continue
-            processed_objects += 1
+        removed = 0
+        for obj in _color_selected_meshes(context):
             color_attrs = obj.data.color_attributes
-            if target_index < 0 or target_index >= len(color_attrs):
-                self.report({'WARNING'}, f"物体 {obj.name} 的索引 {target_index} 超出范围")
-                continue
-            color_attrs.remove(color_attrs[target_index])
-            removed_colors += 1
+            index = color_attrs.find(name)
+            if index != -1:
+                color_attrs.remove(color_attrs[index])
+                removed += 1
+
+            # 保证删除后活动/渲染索引仍然有效
+            if len(color_attrs) > 0:
+                if not (0 <= color_attrs.active_color_index < len(color_attrs)):
+                    color_attrs.active_color_index = min(max(index, 0), len(color_attrs) - 1)
+                if not (0 <= color_attrs.render_color_index < len(color_attrs)):
+                    color_attrs.render_color_index = color_attrs.active_color_index
 
         for area in context.screen.areas:
             area.tag_redraw()
         context.view_layer.update()
-        self.report({'INFO'}, f"处理完成: {processed_objects}个物体, 删除了索引为 {target_index} 的属性层")
-        return {'FINISHED'}
+        self.report({'INFO'}, f"已删除 {removed} 个顶点色（{name}）")
+        return {'FINISHED'} if removed else {'CANCELLED'}
 
 
-class O_AddAndRenameColorAttributes(bpy.types.Operator):
-    bl_idname = "xqfa.color_attr_add_rename"
-    bl_label = "添加顶点色序列"
-    bl_description = "在顶部添加 COLOR, COLOR1... 顶点色层，不覆盖不重命名已有层"
+class O_SetRenderColorAttribute(bpy.types.Operator):
+    bl_idname = "xqfa.color_attr_set_render_item"
+    bl_label = "设为渲染顶点色"
+    bl_description = "把该顶点色设为渲染顶点色（作用于所有选中网格）"
     bl_options = {'REGISTER', 'UNDO'}
 
-    @staticmethod
-    def _prepend_color_attributes(mesh, count):
-        """在顶点色列表顶部添加count个新层，原有层顺序不变向下顺延"""
-        color_attrs = mesh.color_attributes
+    layer_name: StringProperty()
 
-        # 快照原有层（名称、域、数据类型、颜色数据）及活动/渲染索引
-        original = [(a.name, a.domain, a.data_type, [d.color[:] for d in a.data]) for a in color_attrs]
-        active_index = color_attrs.active_color_index
-        render_index = getattr(color_attrs, 'render_color_index', -1)
-
-        # 快照当前活动层的颜色数据，用于填充新增层（新增层内容与活动层相同）
-        active_attr = color_attrs[active_index] if 0 <= active_index < len(original) else None
-        active_data = [d.color[:] for d in active_attr.data] if active_attr else None
-        active_domain = active_attr.domain if active_attr else 'CORNER'
-
-        # 新层命名避免与原有层冲突
-        used_names = {name for name, _, _, _ in original}
-        new_names = []
-        i = 0
-        while len(new_names) < count:
-            name = f"COLOR{i}" if i > 0 else "COLOR"
-            if name not in used_names:
-                used_names.add(name)
-                new_names.append(name)
-            i += 1
-
-        # 1. 删除所有原有层（使列表清空，后续新层自然排在最前）
-        for a in list(color_attrs):
-            color_attrs.remove(a)
-
-        # 2. 创建新层并复制活动层的颜色数据
-        for name in new_names:
-            new_layer = color_attrs.new(name=name, type='BYTE_COLOR', domain='CORNER')
-            if new_layer is None:
-                raise RuntimeError("创建顶点色失败：可能已达数量上限或网格没有面")
-            if active_data is not None:
-                if active_domain == 'CORNER':
-                    for li, col in enumerate(active_data):
-                        new_layer.data[li].color = col
-                else:  # POINT 域：按顶点索引映射到面角
-                    for li, loop in enumerate(mesh.loops):
-                        new_layer.data[li].color = active_data[loop.vertex_index]
-
-        # 3. 按原顺序重建原有层
-        for src_name, src_domain, src_type, color_list in original:
-            copied = color_attrs.new(name=src_name, type=src_type, domain=src_domain)
-            if copied is None:
-                raise RuntimeError("创建顶点色失败：可能已达数量上限或网格没有面")
-            for li, col in enumerate(color_list):
-                copied.data[li].color = col
-
-        # 4. 恢复活动/渲染层（新增层在顶部，原索引整体下移 count 位）
-        if original:
-            color_attrs.active_color_index = active_index + count
-            if render_index >= 0:
-                color_attrs.render_color_index = render_index + count
+    @classmethod
+    def poll(cls, context):
+        return any(obj.type == 'MESH' for obj in context.selected_objects)
 
     def execute(self, context):
-        scene = context.scene
-        target_index = scene.color_attr_target_index
-        count = target_index + 1
-
-        processed_objects = 0
-        added_colors = 0
-
-        for obj in context.selected_objects:
-            if obj.type != 'MESH':
-                continue
-            processed_objects += 1
+        if not self.layer_name:
+            return {'CANCELLED'}
+        for obj in _color_selected_meshes(context):
             color_attrs = obj.data.color_attributes
-            # Blender 每个网格最多 31 个顶点色（MAX_MTCOL 限制）
-            if len(color_attrs) + count > 31:
-                self.report({'WARNING'}, f"物体 {obj.name} 添加顶点色失败：Blender 每网格最多 31 个顶点色（当前 {len(color_attrs)} 个，还需 {count} 个）")
-                continue
-            try:
-                self._prepend_color_attributes(obj.data, count)
-            except RuntimeError as e:
-                self.report({'WARNING'}, f"物体 {obj.name} 添加顶点色失败：{e}")
-                continue
-            added_colors += count
+            index = color_attrs.find(self.layer_name)
+            if index != -1 and color_attrs.render_color_index != index:
+                color_attrs.render_color_index = index
 
         for area in context.screen.areas:
             area.tag_redraw()
-        context.view_layer.update()
-        self.report({'INFO'}, f"处理完成: {processed_objects}个物体, 添加{added_colors}个")
         return {'FINISHED'}
 
 
@@ -370,16 +387,32 @@ class DATA_PT_color_attribute_tools(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
+        obj = context.object
 
-        col = layout.column(align=True)
+        if obj is not None and obj.type == 'MESH' and obj.data is not None:
+            # 原生式顶点色列表：行内改名 + 域/类型标注 + 渲染标记
+            _color_sync_from_active(context)
+            mesh = obj.data
+            color_attrs = mesh.color_attributes
 
-        row = col.row(align=True)
-        row.prop(scene, "color_attr_target_index", text="")
-        row.operator(O_SetActiveColorAttributes.bl_idname, text="", icon="RESTRICT_SELECT_OFF")
-        row.operator(O_SetRenderColorAttributes.bl_idname, text="", icon="RESTRICT_RENDER_OFF")
-        row.operator(O_RemoveColorAttributes.bl_idname, text="", icon="TRASH")
-        row.operator(O_AddAndRenameColorAttributes.bl_idname, text="", icon='ADD')
-        row.operator(O_ConvertColorAttributeType.bl_idname, text="", icon='UV_SYNC_SELECT')
+            row = layout.row()
+            row.template_list(
+                "XQFA_UL_ColorAttributes", "xqfa_color_attributes",
+                mesh, "color_attributes",
+                color_attrs, "active_color_index",
+                rows=min(max(len(color_attrs), 2), 5),
+            )
+            side = row.column(align=True)
+            side.operator(O_AddColorAttribute.bl_idname, text="", icon='ADD')
+            side.operator(O_RemoveColorAttribute.bl_idname, text="", icon='REMOVE')
+
+            selected_meshes = _color_selected_meshes(context)
+            if len(selected_meshes) > 1:
+                layout.label(text=f"批量同步：{len(selected_meshes)} 个网格物体", icon='OBJECT_DATA')
+
+            layout.operator(O_ConvertColorAttributeType.bl_idname, icon='UV_SYNC_SELECT')
+        else:
+            layout.label(text="请选择一个网格物体", icon='INFO')
 
         col = layout.column(align=True)
         row = col.row(align=True)
@@ -401,10 +434,10 @@ class DATA_PT_color_attribute_tools(bpy.types.Panel):
 classes = (
     PaletteColorItem,
     DATA_PT_color_attribute_tools,
-    O_SetActiveColorAttributes,
-    O_SetRenderColorAttributes,
-    O_RemoveColorAttributes,
-    O_AddAndRenameColorAttributes,
+    XQFA_UL_ColorAttributes,
+    O_AddColorAttribute,
+    O_RemoveColorAttribute,
+    O_SetRenderColorAttribute,
     O_ConvertColorAttributeType,
     O_AddColor,
     O_RemoveColor,
@@ -416,13 +449,6 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
 
-    bpy.types.Scene.color_attr_target_index = IntProperty(
-        name="目标顶点色索引",
-        description="要设置的活动/渲染顶点色的索引",
-        default=0,
-        min=0,
-        max=31
-    )
     bpy.types.Scene.palette_colors = CollectionProperty(type=PaletteColorItem)
 
     def add_default_colors():
@@ -443,5 +469,4 @@ def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 
-    del bpy.types.Scene.color_attr_target_index
     del bpy.types.Scene.palette_colors

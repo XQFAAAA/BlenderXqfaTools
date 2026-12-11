@@ -15,6 +15,28 @@ SUBPANEL_ITEMS = (
 )
 
 
+# 原生钉住（右键 Pin Panel / Shift+左键）状态只能在面板绘制时通过 Panel.use_pin 读取，
+# 因此绘制时缓存下来，供 poll 在下拉切换到其他分类后继续显示钉住的面板
+_PINNED_PANELS = {}
+
+
+def _pin_key(panel_name, context):
+    region = getattr(context, 'region', None)
+    return (panel_name, region.as_pointer() if region else 0)
+
+
+def panel_is_visible(cls, context, subpanel):
+    """下拉选中该分类，或该面板已被原生钉住时显示"""
+    if getattr(context.scene, 'active_xbone_subpanel', '') == subpanel:
+        return True
+    return _PINNED_PANELS.get(_pin_key(cls.__name__, context), False)
+
+
+def panel_pin_sync(panel, context):
+    """在 Panel.draw 开头调用，记录该面板当前的原生钉住状态"""
+    _PINNED_PANELS[_pin_key(type(panel).__name__, context)] = bool(panel.use_pin)
+
+
 class MAIN_PT_XBonePanel(bpy.types.Panel):
     bl_idname = "MAIN_PT_XBonePanel"
     bl_label = "XQFA 工具集"

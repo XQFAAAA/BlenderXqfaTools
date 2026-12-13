@@ -1,6 +1,15 @@
 # type: ignore
 import bpy
-from bpy.props import IntProperty, StringProperty, FloatVectorProperty
+import gpu
+from bpy.props import (
+    CollectionProperty,
+    FloatVectorProperty,
+    IntProperty,
+    PointerProperty,
+    StringProperty,
+)
+from bpy.types import PropertyGroup
+from gpu_extras.batch import batch_for_shader
 import numpy as np
 
 
@@ -62,6 +71,217 @@ def _deferred_add_tex_node(img_name):
         return None  # 取消注册计时器
 
     return _deferred
+
+
+# ---------------------------------------------------------------- 节点交换
+def _node_under_mouse(context, event):
+    """返回节点编辑器中鼠标位置下的节点（忽略帧节点和隐藏节点）"""
+    space = context.space_data
+    tree = getattr(space, 'edit_tree', None)
+    if tree is None:
+        return None
+    try:
+        space.cursor_location_from_region(event.mouse_region_x, event.mouse_region_y)
+    except (AttributeError, RuntimeError):
+        return None
+    mx, my = space.cursor_location
+    dpi = bpy.context.preferences.system.dpi / 72.0
+
+    hits = []
+    for node in tree.nodes:
+        if node.type == 'FRAME' or node.hide:
+            continue
+        loc = getattr(node, 'location_absolute', node.location)
+        dim_x = node.dimensions.x / dpi
+        dim_y = node.dimensions.y / dpi
+        if loc.x <= mx <= loc.x + dim_x and loc.y - dim_y <= my <= loc.y:
+            # 多个节点重叠时取中心最近的一个
+            dist = abs(mx - (loc.x + dim_x / 2)) + abs(my - (loc.y - dim_y / 2))
+            hits.append((dist, node))
+    if not hits:
+        return None
+    hits.sort(key=lambda item: item[0])
+    return hits[0][1]
+
+
+def _swap_nodes(tree, node_a, node_b):
+    """交换两个节点的连接（连线按 socket 顺序对应到对方，节点位置不变）"""
+    def snapshot(node, other):
+        inputs = []
+        outputs = []
+        node_inputs = list(node.inputs)
+        node_outputs = list(node.outputs)
+        for link in tree.links:
+            # 两节点之间的连线交换后含义不明确，直接丢弃
+            if link.to_node == other or link.from_node == other:
+                continue
+            if link.to_node == node and link.to_socket in node_inputs:
+                inputs.append((link.from_socket, node_inputs.index(link.to_socket)))
+            elif link.from_node == node and link.from_socket in node_outputs:
+                outputs.append((node_outputs.index(link.from_socket), link.to_socket))
+        return inputs, outputs
+
+    a_inputs, a_outputs = snapshot(node_a, node_b)
+    b_inputs, b_outputs = snapshot(node_b, node_a)
+
+    for link in list(tree.links):
+        if link.from_node in (node_a, node_b) or link.to_node in (node_a, node_b):
+            tree.links.remove(link)
+
+    def restore(inputs, outputs, node):
+        for from_socket, index in inputs:
+            if index < len(node.inputs):
+                tree.links.new(from_socket, node.inputs[index])
+        for index, to_socket in outputs:
+            if index < len(node.outputs):
+                tree.links.new(node.outputs[index], to_socket)
+
+    # B 原有的连接挪到 A 上，A 原有的连接挪到 B 上
+    restore(b_inputs, b_outputs, node_a)
+    restore(a_inputs, a_outputs, node_b)
+
+
+# ---------------------------------------------------------------- 拖动高亮
+_swap_draw_handle = None
+
+
+def _draw_polyline_2d(points, width, color):
+    shader = gpu.shader.from_builtin('POLYLINE_SMOOTH_COLOR')
+    shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
+    shader.uniform_float("lineWidth", width)
+    batch = batch_for_shader(
+        shader, 'LINE_STRIP',
+        {"pos": points, "color": [color] * len(points)},
+    )
+    batch.draw(shader)
+
+
+def _node_region_bounds(context, node):
+    """节点外框在当前区域内的像素坐标"""
+    dpi = bpy.context.preferences.system.dpi / 72.0
+    loc = getattr(node, 'location_absolute', node.location)
+    view2d = context.region.view2d
+    x1, y1 = view2d.view_to_region((loc.x + 1.0) * dpi, (loc.y + 1.0) * dpi, clip=False)
+    x2, y2 = view2d.view_to_region(
+        (loc.x + 1.0) * dpi + node.dimensions.x,
+        (loc.y + 1.0) * dpi - node.dimensions.y,
+        clip=False,
+    )
+    pad = 4.0
+    return (min(x1, x2) - pad, min(y1, y2) - pad, max(x1, x2) + pad, max(y1, y2) + pad)
+
+
+def _draw_swap_overlay(op):
+    """拖动时绘制高亮轨迹与起止节点边框"""
+    context = bpy.context
+    area = context.area
+    if area is None or area.type != 'NODE_EDITOR':
+        return
+    tree = getattr(context.space_data, 'edit_tree', None)
+    if tree is None or not hasattr(op, '_mouse_x'):
+        return
+
+    gpu.state.blend_set('ALPHA')
+    color = (1.0, 0.55, 0.15, 0.9)
+
+    start = tree.nodes.get(getattr(op, '_start_name', ''))
+    target = tree.nodes.get(getattr(op, '_target_name', '') or '')
+    for node in (start, target):
+        if node is None:
+            continue
+        x1, y1, x2, y2 = _node_region_bounds(context, node)
+        _draw_polyline_2d([(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)], 3.0, color)
+
+    sx, sy = op._start_mouse
+    _draw_polyline_2d([(sx, sy), (op._mouse_x, op._mouse_y)], 3.0, color)
+    gpu.state.blend_set('NONE')
+
+
+def _remove_swap_overlay():
+    global _swap_draw_handle
+    if _swap_draw_handle is not None:
+        try:
+            bpy.types.SpaceNodeEditor.draw_handler_remove(_swap_draw_handle, 'WINDOW')
+        except (RuntimeError, ValueError):
+            pass
+        _swap_draw_handle = None
+
+
+def _add_swap_overlay(op):
+    global _swap_draw_handle
+    _remove_swap_overlay()
+    _swap_draw_handle = bpy.types.SpaceNodeEditor.draw_handler_add(
+        _draw_swap_overlay, (op,), 'WINDOW', 'POST_PIXEL',
+    )
+
+
+class XQFA_OT_swap_nodes(bpy.types.Operator):
+    """Shift+Ctrl+Alt+右键从一个节点拖到另一个节点，交换两者的连接（位置不变）"""
+    bl_idname = "xqfa.swap_nodes"
+    bl_label = "交换节点连接"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def invoke(self, context, event):
+        space = context.space_data
+        if space is None or space.type != 'NODE_EDITOR':
+            return {'CANCELLED'}
+        tree = space.edit_tree
+        if tree is None or not tree.is_editable:
+            return {'CANCELLED'}
+        node = _node_under_mouse(context, event)
+        if node is None:
+            return {'CANCELLED'}
+
+        self._start_name = node.name
+        self._target_name = ''
+        self._start_mouse = (event.mouse_region_x, event.mouse_region_y)
+        self._mouse_x, self._mouse_y = self._start_mouse
+        _add_swap_overlay(self)
+        context.window_manager.modal_handler_add(self)
+        context.window.cursor_modal_set('CROSSHAIR')
+        context.area.tag_redraw()
+        return {'RUNNING_MODAL'}
+
+    def _end_modal(self, context):
+        context.window.cursor_modal_restore()
+        _remove_swap_overlay()
+        if context.area is not None:
+            context.area.tag_redraw()
+
+    def modal(self, context, event):
+        if event.type == 'MOUSEMOVE':
+            self._mouse_x = event.mouse_region_x
+            self._mouse_y = event.mouse_region_y
+            target = _node_under_mouse(context, event)
+            self._target_name = (
+                target.name if target is not None and target.name != self._start_name else ''
+            )
+            if context.area is not None:
+                context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        if event.type == 'ESC' or event.type == 'WINDOW_DEACTIVATE':
+            self._end_modal(context)
+            return {'CANCELLED'}
+        if event.type in {'RIGHTMOUSE', 'LEFTMOUSE'} and event.value == 'RELEASE':
+            self._end_modal(context)
+            if event.type != 'RIGHTMOUSE':
+                return {'CANCELLED'}
+            space = context.space_data
+            tree = space.edit_tree if space is not None else None
+            if tree is None or not tree.is_editable:
+                return {'CANCELLED'}
+            start = tree.nodes.get(getattr(self, '_start_name', ''))
+            target = _node_under_mouse(context, event)
+            if start is None or target is None or target == start:
+                return {'CANCELLED'}
+            _swap_nodes(tree, start, target)
+            for node in tree.nodes:
+                node.select = False
+            start.select = True
+            target.select = True
+            tree.nodes.active = target
+            return {'FINISHED'}
+        return {'RUNNING_MODAL'}
 
 
 class XQFA_OT_detect_normal_format(bpy.types.Operator):
@@ -286,13 +506,8 @@ class XQFA_OT_viewer_to_material(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class XQFA_OT_create_packed_image(bpy.types.Operator):
-    """创建指定颜色的纯色图片并打包到当前材质"""
-    bl_idname = "xqfa.create_packed_image"
-    bl_label = "新建打包图像"
-    bl_description = "创建纯色图片，打包到 .blend 并添加到当前材质的图像纹理节点"
-    bl_options = {'REGISTER', 'UNDO'}
-
+class XQFA_PackedImageSettings(PropertyGroup):
+    """新建打包图像的当前参数（对话框与预设共用）"""
     image_name: StringProperty(
         name="图像名称",
         default="NewPacked",
@@ -325,6 +540,52 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
         description="填充图像的 RGBA 默认颜色",
     )
 
+
+class XQFA_PackedImagePreset(PropertyGroup):
+    """新建打包图像的参数预设"""
+    name: StringProperty(
+        name="图像名称",
+        default="NewPacked",
+    )
+
+    width: IntProperty(
+        name="宽度",
+        default=1024,
+        min=4,
+        max=16384,
+    )
+
+    height: IntProperty(
+        name="高度",
+        default=1024,
+        min=4,
+        max=16384,
+    )
+
+    color: FloatVectorProperty(
+        name="颜色",
+        subtype='COLOR',
+        size=4,
+        default=(0.5, 0.5, 0.5, 1.0),
+        min=0.0,
+        max=1.0,
+    )
+
+
+# 新建打包图像的分辨率快捷按钮（边长, 显示文字）
+_PACKED_IMAGE_RESOLUTIONS = ((256, "256"), (512, "512"), (1024, "1K"), (2048, "2K"), (4096, "4K"))
+
+# 节点交换快捷键的 keymap 项（register 时创建，unregister 时移除）
+_swap_keymap = None
+
+
+class XQFA_OT_create_packed_image(bpy.types.Operator):
+    """创建指定颜色的纯色图片并打包到当前材质"""
+    bl_idname = "xqfa.create_packed_image"
+    bl_label = "新建打包图像"
+    bl_description = "创建纯色图片，打包到 .blend 并添加到当前材质的图像纹理节点；可把当前参数保存为预设"
+    bl_options = {'REGISTER', 'UNDO'}
+
     @classmethod
     def poll(cls, context):
         return (context.active_object is not None and
@@ -335,20 +596,61 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
 
     def draw(self, context):
         layout = self.layout
-        col = layout.column()
-        col.prop(self, 'image_name')
-        col.prop(self, 'width')
-        col.prop(self, 'height')
-        col.prop(self, 'default_color')
+        scene = context.scene
+        settings = scene.xqfa_packed_image_settings
+        presets = scene.xqfa_packed_image_presets
+
+        layout.prop(settings, 'image_name', text="")
+
+        # 分辨率快捷按钮（无文本标签）
+        row = layout.row(align=True)
+        for size, label in _PACKED_IMAGE_RESOLUTIONS:
+            op = row.operator(
+                XQFA_OT_set_packed_image_resolution.bl_idname,
+                text=label,
+                depress=(settings.width == size and settings.height == size),
+            )
+            op.size = size
+
+        layout.prop(settings, 'default_color', text="")
+
+        # 预设以名称标识，名称与当前图像名称一致的视为选中
+        active_index = -1
+        for index, preset in enumerate(presets):
+            if preset.name == settings.image_name:
+                active_index = index
+                break
+
+        row = layout.row(align=True)
+        row.label(text="预设")
+        row.operator(XQFA_OT_add_packed_image_preset.bl_idname, text="", icon='ADD')
+        remove_col = row.row(align=True)
+        remove_col.enabled = active_index != -1
+        remove_col.operator(XQFA_OT_remove_packed_image_preset.bl_idname, text="", icon='REMOVE')
+
+        if len(presets) == 0:
+            layout.label(text="点击 + 保存当前参数为预设", icon='INFO')
+        else:
+            grid = layout.grid_flow(row_major=True, columns=3, even_columns=True, even_rows=True, align=True)
+            for index, preset in enumerate(presets):
+                op = grid.operator(
+                    XQFA_OT_apply_packed_image_preset.bl_idname,
+                    text=preset.name,
+                    translate=False,
+                    depress=(index == active_index),
+                )
+                op.preset_index = index
 
     def execute(self, context):
+        settings = context.scene.xqfa_packed_image_settings
+
         # 1. 检查活动材质
         mat = context.active_object.active_material
         if not mat.use_nodes:
             mat.use_nodes = True
 
         # 2. 自动去重图像名称
-        name = self.image_name
+        name = settings.image_name
         if not name:
             name = "NewPacked"
         base_name = name
@@ -360,8 +662,8 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
         # 3. 创建图像并填充颜色
         new_img = bpy.data.images.new(
             name=name,
-            width=self.width,
-            height=self.height,
+            width=settings.width,
+            height=settings.height,
             alpha=True,
         )
 
@@ -369,9 +671,9 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
         # default_color 为场景线性颜色，而新建图像默认是 sRGB 色彩空间，
         # 其像素缓冲区按 sRGB 编码存储，因此写入前需做 Linear→sRGB 编码，
         # 否则拾色器里选的 7F7F7F 会变成 373737。
-        w, h = self.width, self.height
+        w, h = settings.width, settings.height
         pixels = np.empty(w * h * 4, dtype=np.float32)
-        r, g, b, a = self.default_color
+        r, g, b, a = settings.default_color
         srgb = np.array([r, g, b], dtype=np.float32)
         mask = srgb <= 0.0031308
         srgb[mask] *= 12.92
@@ -393,6 +695,102 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
             int(round(srgb[0] * 255)), int(round(srgb[1] * 255)), int(round(srgb[2] * 255)))
         self.report({'INFO'}, f"已创建打包图像 '{name}' ({w}x{h}, 颜色: {color_hex})")
         return {'FINISHED'}
+
+
+class XQFA_OT_add_packed_image_preset(bpy.types.Operator):
+    """把当前参数保存为预设（同名预设会被更新）"""
+    bl_idname = "xqfa.add_packed_image_preset"
+    bl_label = "保存为预设"
+    bl_description = "把当前名称、分辨率、颜色保存为预设；名称相同则更新该预设"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        settings = context.scene.xqfa_packed_image_settings
+        presets = context.scene.xqfa_packed_image_presets
+        name = settings.image_name or "NewPacked"
+
+        # 以名称为唯一标识：同名预设直接更新
+        for preset in presets:
+            if preset.name == name:
+                preset.width = settings.width
+                preset.height = settings.height
+                preset.color = settings.default_color
+                self.report({'INFO'}, f"已更新预设 '{name}'")
+                return {'FINISHED'}
+
+        preset = presets.add()
+        preset.name = name
+        preset.width = settings.width
+        preset.height = settings.height
+        preset.color = settings.default_color
+        self.report({'INFO'}, f"已添加预设 '{name}'")
+        return {'FINISHED'}
+
+
+class XQFA_OT_apply_packed_image_preset(bpy.types.Operator):
+    """点击应用预设；Shift+点击删除该预设"""
+    bl_idname = "xqfa.apply_packed_image_preset"
+    bl_label = "应用预设"
+    bl_description = "点击应用此预设；Shift+点击删除此预设"
+    bl_options = {'REGISTER'}
+
+    preset_index: IntProperty(default=-1)
+
+    def invoke(self, context, event):
+        if event.shift:
+            presets = context.scene.xqfa_packed_image_presets
+            if 0 <= self.preset_index < len(presets):
+                presets.remove(self.preset_index)
+                self.report({'INFO'}, "已删除预设")
+            return {'FINISHED'}
+        return self.execute(context)
+
+    def execute(self, context):
+        presets = context.scene.xqfa_packed_image_presets
+        if not (0 <= self.preset_index < len(presets)):
+            return {'CANCELLED'}
+        preset = presets[self.preset_index]
+        settings = context.scene.xqfa_packed_image_settings
+        settings.image_name = preset.name
+        settings.width = preset.width
+        settings.height = preset.height
+        settings.default_color = preset.color
+        return {'FINISHED'}
+
+
+class XQFA_OT_set_packed_image_resolution(bpy.types.Operator):
+    """把新建图像的分辨率设为该边长"""
+    bl_idname = "xqfa.set_packed_image_resolution"
+    bl_label = "分辨率"
+    bl_options = {'REGISTER'}
+
+    size: IntProperty(default=1024, min=4, max=16384)
+
+    def execute(self, context):
+        settings = context.scene.xqfa_packed_image_settings
+        settings.width = self.size
+        settings.height = self.size
+        return {'FINISHED'}
+
+
+class XQFA_OT_remove_packed_image_preset(bpy.types.Operator):
+    """删除名称与当前一致的预设"""
+    bl_idname = "xqfa.remove_packed_image_preset"
+    bl_label = "删除预设"
+    bl_description = "删除名称与当前图像名称一致的预设；也可以 Shift+点击预设按钮删除"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        settings = context.scene.xqfa_packed_image_settings
+        presets = context.scene.xqfa_packed_image_presets
+        for index, preset in enumerate(presets):
+            if preset.name == settings.image_name:
+                preset_name = preset.name
+                presets.remove(index)
+                self.report({'INFO'}, f"已删除预设 '{preset_name}'")
+                return {'FINISHED'}
+        self.report({'WARNING'}, "当前名称没有对应的预设")
+        return {'CANCELLED'}
 
 
 class XQFA_OT_duplicate_packed_image(bpy.types.Operator):
@@ -970,10 +1368,17 @@ class XQFA_PT_material_tools(bpy.types.Panel):
         col.operator(XQFA_OT_toggle_view_transform.bl_idname, icon='MOD_TONEMAP')
 
 classes = (
+    XQFA_PackedImageSettings,
+    XQFA_PackedImagePreset,
     XQFA_OT_detect_normal_format,
     XQFA_OT_ensure_material,
     XQFA_OT_viewer_to_material,
     XQFA_OT_create_packed_image,
+    XQFA_OT_add_packed_image_preset,
+    XQFA_OT_apply_packed_image_preset,
+    XQFA_OT_remove_packed_image_preset,
+    XQFA_OT_set_packed_image_resolution,
+    XQFA_OT_swap_nodes,
     XQFA_OT_duplicate_packed_image,
     XQFA_OT_extract_id_masks,
     XQFA_OT_set_image_rgba,
@@ -987,18 +1392,48 @@ classes = (
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.Scene.xqfa_packed_image_settings = PointerProperty(type=XQFA_PackedImageSettings)
+    bpy.types.Scene.xqfa_packed_image_presets = CollectionProperty(type=XQFA_PackedImagePreset)
     try:
         bpy.types.NODE_MT_context_menu.append(draw_external_edit_menu)
     except RuntimeError:
         # 热重载时菜单项可能已存在
         pass
 
+    # Shift+Ctrl+Alt+右键拖动：交换两个节点
+    global _swap_keymap
+    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    if keyconfig is not None:
+        keymap = keyconfig.keymaps.new(name='Node Editor', space_type='NODE_EDITOR')
+        keymap_item = keymap.keymap_items.new(
+            XQFA_OT_swap_nodes.bl_idname, 'RIGHTMOUSE', 'PRESS',
+            ctrl=True, shift=True, alt=True,
+        )
+        _swap_keymap = (keymap, keymap_item)
+
 
 def unregister():
+    global _swap_keymap
+    _remove_swap_overlay()
+    if _swap_keymap is not None:
+        keymap, keymap_item = _swap_keymap
+        try:
+            keymap.keymap_items.remove(keymap_item)
+        except (RuntimeError, ReferenceError):
+            pass
+        _swap_keymap = None
     try:
         bpy.types.NODE_MT_context_menu.remove(draw_external_edit_menu)
     except RuntimeError:
         # 热重载时菜单项可能已被移除
+        pass
+    try:
+        del bpy.types.Scene.xqfa_packed_image_settings
+    except AttributeError:
+        pass
+    try:
+        del bpy.types.Scene.xqfa_packed_image_presets
+    except AttributeError:
         pass
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

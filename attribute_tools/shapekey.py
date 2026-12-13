@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Dict, Tuple, Set, List, Optional
 from bpy.props import IntProperty, FloatProperty, PointerProperty
 from bpy_extras.io_utils import ImportHelper
-from ..panel import panel_is_visible, panel_pin_sync
+from ..panel import panel_is_visible
 
 from ..common.csv_io import (
     read_csv_file as _read_csv_file,
@@ -58,11 +58,10 @@ class DATA_PT_shape_key_tools(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # 下拉列表选中“形态键”，或该面板已被原生钉住时显示
-        return panel_is_visible(cls, context, 'ShapeKeys')
+        # 分类按钮选中“形态键”时显示
+        return panel_is_visible(context, 'ShapeKeys')
 
     def draw(self, context):
-        panel_pin_sync(self, context)
         layout = self.layout
         col = layout.column(align=True)
         col.operator(O_ShapeKeysMatchRename.bl_idname, text=O_ShapeKeysMatchRename.bl_label, icon="SORTBYEXT")

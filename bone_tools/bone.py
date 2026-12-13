@@ -2,7 +2,7 @@
 import bpy
 
 from bpy_extras.io_utils import ImportHelper
-from ..panel import panel_is_visible, panel_pin_sync
+from ..panel import panel_is_visible
 from ..common.bone_utils import select_pose_bone as _select_pose_bone
 from ..common.csv_io import (
     read_csv_file as _read_csv_file,
@@ -920,11 +920,10 @@ class P_VertexGroups(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # 下拉列表选中“骨骼”，或该面板已被原生钉住时显示
-        return panel_is_visible(cls, context, 'BoneVertexGroups')
+        # 分类按钮选中“骨骼”时显示
+        return panel_is_visible(context, 'BoneVertexGroups')
 
     def draw(self, context):
-        panel_pin_sync(self, context)
         layout = self.layout
 
         col = layout.column(align=True)

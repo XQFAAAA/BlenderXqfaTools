@@ -10,7 +10,7 @@ from bpy.props import (StringProperty,
                        CollectionProperty)
 from bpy.types import PropertyGroup
 from typing import Dict, List, Optional, Tuple
-from ..panel import panel_is_visible, panel_pin_sync
+from ..panel import panel_is_visible
 
 
 ##########################
@@ -383,11 +383,10 @@ class DATA_PT_color_attribute_tools(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # 下拉列表选中“顶点色”，或该面板已被原生钉住时显示
-        return panel_is_visible(cls, context, 'VertexColors')
+        # 分类按钮选中“顶点色”时显示
+        return panel_is_visible(context, 'VertexColors')
 
     def draw(self, context):
-        panel_pin_sync(self, context)
         layout = self.layout
         scene = context.scene
         obj = context.object

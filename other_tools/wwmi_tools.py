@@ -1,7 +1,7 @@
 # type: ignore
 import bpy
 from bpy.props import EnumProperty, FloatProperty
-from ..panel import panel_is_visible, panel_pin_sync
+from ..panel import panel_is_visible
 
 
 # --- 界面面板 ---
@@ -15,11 +15,10 @@ class XQFA_PT_WWMI(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # 下拉列表选中“WWMI”，或该面板已被原生钉住时显示
-        return panel_is_visible(cls, context, 'WWMI')
+        # 分类按钮选中“WWMI”时显示
+        return panel_is_visible(context, 'WWMI')
 
     def draw(self, context):
-        panel_pin_sync(self, context)
         layout = self.layout
         col = layout.column()
         col.operator(XQFA_OT_SyncExtractUnpack.bl_idname, icon="UV_SYNC_SELECT")

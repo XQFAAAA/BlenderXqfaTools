@@ -5,7 +5,7 @@ import numpy as np
 import time
 from mathutils import kdtree
 from typing import Dict, Tuple, Set, List, Optional
-from ..panel import panel_is_visible, panel_pin_sync
+from ..panel import panel_is_visible
 
 
 def _rename_vgs_safe(vgs: bpy.types.VertexGroups, renames: List[Tuple[str, str]]) -> Tuple[int, int]:
@@ -81,11 +81,10 @@ class DATA_PT_vertex_group_tools(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # 下拉列表选中“顶点组”，或该面板已被原生钉住时显示
-        return panel_is_visible(cls, context, 'VertexGroups')
+        # 分类按钮选中“顶点组”时显示
+        return panel_is_visible(context, 'VertexGroups')
 
     def draw(self, context):
-        panel_pin_sync(self, context)
         layout = self.layout
 
         col = layout.column(align=True)

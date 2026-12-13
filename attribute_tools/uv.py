@@ -5,7 +5,7 @@ import mathutils
 from mathutils import Vector
 import math
 from typing import Dict, List, Optional, Tuple
-from ..panel import panel_is_visible, panel_pin_sync
+from ..panel import panel_is_visible
 
 class DATA_PT_uv_map_tools(bpy.types.Panel):
     bl_label = "UV贴图"
@@ -16,11 +16,10 @@ class DATA_PT_uv_map_tools(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # 下拉列表选中“UV贴图”，或该面板已被原生钉住时显示
-        return panel_is_visible(cls, context, 'UVMap')
+        # 分类按钮选中“UV贴图”时显示
+        return panel_is_visible(context, 'UVMap')
 
     def draw(self, context):
-        panel_pin_sync(self, context)
         layout = self.layout
         obj = context.object
 

@@ -2,7 +2,7 @@
 import bpy
 import bmesh
 from bpy.props import IntProperty, PointerProperty
-from ..panel import panel_is_visible, panel_pin_sync
+from ..panel import panel_is_visible
 
 
 # --- 坐标/原点工具辅助 ---
@@ -40,11 +40,10 @@ class XQFA_PT_Demo(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # 下拉列表选中“测试”，或该面板已被原生钉住时显示
-        return panel_is_visible(cls, context, 'Misc')
+        # 分类按钮选中“测试”时显示
+        return panel_is_visible(context, 'Misc')
 
     def draw(self, context):
-        panel_pin_sync(self, context)
         layout = self.layout
         col = layout.column()
         col.operator(XQFA_OT_SeparateByMaterial.bl_idname, icon="MATERIAL")

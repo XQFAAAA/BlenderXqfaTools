@@ -1,0 +1,59 @@
+[
+  {
+    "name": "N",
+    "width": 256,
+    "height": 256,
+    "color": [
+      0.2140180766582489,
+      0.21402177214622498,
+      0.0,
+      1.0
+    ],
+    "rows": [
+      {
+        "image": "",
+        "channel": "R",
+        "invert": false
+      },
+      {
+        "image": "",
+        "channel": "G",
+        "invert": false
+      },
+      {
+        "image": "",
+        "channel": "B",
+        "invert": false
+      },
+      {
+        "image": "",
+        "channel": "A",
+        "invert": false
+      }
+    ]
+  },
+  {
+    "name": "FTM",
+    "width": 256,
+    "height": 256,
+    "color": [
+      1.0,
+      0.0,
+      0.21402177214622498,
+      1.0
+    ],
+    "rows": []
+  },
+  {
+    "name": "ID",
+    "width": 256,
+    "height": 256,
+    "color": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ],
+    "rows": []
+  }
+]

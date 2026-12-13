@@ -2,7 +2,9 @@
 import bpy
 import gpu
 from bpy.props import (
+    BoolProperty,
     CollectionProperty,
+    EnumProperty,
     FloatVectorProperty,
     IntProperty,
     PointerProperty,
@@ -10,7 +12,21 @@ from bpy.props import (
 )
 from bpy.types import PropertyGroup
 from gpu_extras.batch import batch_for_shader
+import json
 import numpy as np
+import os
+
+# 新建打包图像的输出通道顺序
+_CHANNEL_LEVELS = ('R', 'G', 'B', 'A')
+
+_CHANNEL_ITEMS = (
+    ('R', "R", "红色通道"),
+    ('G', "G", "绿色通道"),
+    ('B', "B", "蓝色通道"),
+    ('A', "A", "透明通道"),
+)
+
+_CHANNEL_ICONS = ('COLOR_RED', 'COLOR_GREEN', 'COLOR_BLUE', 'IMAGE_ALPHA')
 
 
 def _get_active_node(context):
@@ -541,6 +557,13 @@ class XQFA_PackedImageSettings(PropertyGroup):
     )
 
 
+class XQFA_PackedImagePresetRow(PropertyGroup):
+    """打包图像预设中的一行通道设置"""
+    image: PointerProperty(name="图像", type=bpy.types.Image)
+    channel: EnumProperty(items=_CHANNEL_ITEMS, default='R')
+    invert: BoolProperty(default=False)
+
+
 class XQFA_PackedImagePreset(PropertyGroup):
     """新建打包图像的参数预设"""
     name: StringProperty(
@@ -571,12 +594,139 @@ class XQFA_PackedImagePreset(PropertyGroup):
         max=1.0,
     )
 
+    rows: CollectionProperty(type=XQFA_PackedImagePresetRow)
+
 
 # 新建打包图像的分辨率快捷按钮（边长, 显示文字）
 _PACKED_IMAGE_RESOLUTIONS = ((256, "256"), (512, "512"), (1024, "1K"), (2048, "2K"), (4096, "4K"))
 
 # 节点交换快捷键的 keymap 项（register 时创建，unregister 时移除）
 _swap_keymap = None
+
+
+def _ensure_packed_image_rows(scene):
+    """保证场景中有固定的 R/G/B/A 四行通道来源"""
+    rows = scene.xqfa_packed_image_rows
+    if len(rows) != len(_CHANNEL_LEVELS):
+        rows.clear()
+        for level in _CHANNEL_LEVELS:
+            row = rows.add()
+            row.channel = level
+    return rows
+
+
+def _copy_rows_to_preset(rows, preset):
+    preset.rows.clear()
+    for row in rows:
+        preset_row = preset.rows.add()
+        preset_row.image = row.image
+        preset_row.channel = row.channel
+        preset_row.invert = row.invert
+
+
+def _apply_preset_rows(preset, rows):
+    # 旧版预设没有通道行数据，应用时保留当前行设置
+    if len(preset.rows) == 0:
+        return
+    for index, row in enumerate(rows):
+        if index < len(preset.rows):
+            preset_row = preset.rows[index]
+            row.image = preset_row.image
+            row.channel = preset_row.channel
+            row.invert = preset_row.invert
+        else:
+            row.image = None
+            row.channel = _CHANNEL_LEVELS[index]
+            row.invert = False
+
+
+# 预设保存在插件目录，跨工程复用
+_PRESETS_FILE = os.path.join(os.path.dirname(__file__), "packed_image_presets.json")
+
+
+def _save_presets(scene):
+    """把当前场景的预设写入插件目录的 JSON 文件"""
+    payload = []
+    for preset in scene.xqfa_packed_image_presets:
+        payload.append({
+            'name': preset.name,
+            'width': preset.width,
+            'height': preset.height,
+            'color': list(preset.color),
+            'rows': [
+                {
+                    'image': row.image.name if row.image is not None else "",
+                    'channel': row.channel,
+                    'invert': bool(row.invert),
+                }
+                for row in preset.rows
+            ],
+        })
+    try:
+        with open(_PRESETS_FILE, 'w', encoding='utf-8') as file:
+            json.dump(payload, file, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def _load_presets(scene):
+    """从插件目录的 JSON 文件读取预设；文件不存在时先把当前预设导出"""
+    if not os.path.exists(_PRESETS_FILE):
+        _save_presets(scene)
+        return
+    try:
+        with open(_PRESETS_FILE, 'r', encoding='utf-8') as file:
+            payload = json.load(file)
+    except (OSError, ValueError):
+        return
+    if not isinstance(payload, list):
+        return
+
+    presets = scene.xqfa_packed_image_presets
+    presets.clear()
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        preset = presets.add()
+        preset.name = item.get('name') or "NewPacked"
+        preset.width = item.get('width', 1024)
+        preset.height = item.get('height', 1024)
+        color = item.get('color')
+        if isinstance(color, list) and len(color) == 4:
+            preset.color = color
+        for row_item in item.get('rows') or []:
+            if not isinstance(row_item, dict):
+                continue
+            row = preset.rows.add()
+            image_name = row_item.get('image') or ""
+            # 跨工程时来源图像可能不存在，缺失则留空
+            row.image = bpy.data.images.get(image_name) if image_name else None
+            channel = row_item.get('channel')
+            if channel in _CHANNEL_LEVELS:
+                row.channel = channel
+            row.invert = bool(row_item.get('invert'))
+
+
+def _load_presets_all_scenes(dummy=None):
+    """打开工程后把插件里的预设同步到各场景（load_post 处理函数）"""
+    for scene in bpy.data.scenes:
+        _load_presets(scene)
+
+
+def _draw_preset_grid(layout, presets, active_index, node_name=""):
+    """预设按钮固定每行 3 个，行与行之间紧凑（对话框与节点共用）"""
+    col = layout.column(align=True)
+    for start in range(0, len(presets), 3):
+        preset_row = col.row(align=True)
+        for index in range(start, min(start + 3, len(presets))):
+            op = preset_row.operator(
+                XQFA_OT_apply_packed_image_preset.bl_idname,
+                text=presets[index].name,
+                translate=False,
+                depress=(index == active_index),
+            )
+            op.preset_index = index
+            op.node_name = node_name
 
 
 class XQFA_OT_create_packed_image(bpy.types.Operator):
@@ -592,7 +742,8 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
                 context.active_object.active_material is not None)
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=300)
+        _ensure_packed_image_rows(context.scene)
+        return context.window_manager.invoke_props_dialog(self, width=360)
 
     def draw(self, context):
         layout = self.layout
@@ -602,17 +753,38 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
 
         layout.prop(settings, 'image_name', text="")
 
-        # 分辨率快捷按钮（无文本标签）
-        row = layout.row(align=True)
+        rows = _ensure_packed_image_rows(scene)
+        has_sources = any(row.image is not None for row in rows)
+
+        # 有来源图像时分辨率由来源决定，按钮置灰
+        res_row = layout.row(align=True)
+        res_row.enabled = not has_sources
         for size, label in _PACKED_IMAGE_RESOLUTIONS:
-            op = row.operator(
+            op = res_row.operator(
                 XQFA_OT_set_packed_image_resolution.bl_idname,
                 text=label,
-                depress=(settings.width == size and settings.height == size),
+                depress=(not has_sources and settings.width == size and settings.height == size),
             )
             op.size = size
 
         layout.prop(settings, 'default_color', text="")
+
+        # 通道来源：默认折叠；四行可选图像与通道，未选图像时保留默认颜色
+        header, panel = layout.panel("xqfa_packed_image_sources", default_closed=True)
+        header.label(text="通道来源")
+        if panel is not None:
+            for index, row in enumerate(rows):
+                row_ui = panel.row(align=True)
+                row_ui.label(text="", icon=_CHANNEL_ICONS[index])
+                op = row_ui.operator(XQFA_OT_pick_pack_row_image.bl_idname, text="", icon='EYEDROPPER')
+                op.row_index = index
+                row_ui.template_ID(row, 'image', text="")
+                channel_col = row_ui.row(align=True)
+                channel_col.ui_units_x = 4.5
+                channel_col.prop(row, 'channel', text="")
+                row_ui.prop(row, 'invert', text="")
+            if has_sources:
+                panel.label(text="有来源图像时，分辨率取来源图像最大值")
 
         # 预设以名称标识，名称与当前图像名称一致的视为选中
         active_index = -1
@@ -631,15 +803,7 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
         if len(presets) == 0:
             layout.label(text="点击 + 保存当前参数为预设", icon='INFO')
         else:
-            grid = layout.grid_flow(row_major=True, columns=3, even_columns=True, even_rows=True, align=True)
-            for index, preset in enumerate(presets):
-                op = grid.operator(
-                    XQFA_OT_apply_packed_image_preset.bl_idname,
-                    text=preset.name,
-                    translate=False,
-                    depress=(index == active_index),
-                )
-                op.preset_index = index
+            _draw_preset_grid(layout, presets, active_index)
 
     def execute(self, context):
         settings = context.scene.xqfa_packed_image_settings
@@ -649,51 +813,19 @@ class XQFA_OT_create_packed_image(bpy.types.Operator):
         if not mat.use_nodes:
             mat.use_nodes = True
 
-        # 2. 自动去重图像名称
-        name = settings.image_name
-        if not name:
-            name = "NewPacked"
-        base_name = name
-        idx = 1
-        while bpy.data.images.get(name):
-            name = f"{base_name}.{idx:03d}"
-            idx += 1
+        # 2. 按通道行合成打包图像（无来源时使用分辨率按钮与默认颜色）
+        rows = _ensure_packed_image_rows(context.scene)
+        result = _build_packed_image(
+            rows, settings.image_name or "NewPacked", settings.width, settings.default_color)
+        if result is None:
+            self.report({'ERROR'}, "无法创建图像：请检查分辨率设置")
+            return {'CANCELLED'}
+        name, w, h = result
 
-        # 3. 创建图像并填充颜色
-        new_img = bpy.data.images.new(
-            name=name,
-            width=settings.width,
-            height=settings.height,
-            alpha=True,
-        )
-
-        # 用指定颜色填充全部像素
-        # default_color 为场景线性颜色，而新建图像默认是 sRGB 色彩空间，
-        # 其像素缓冲区按 sRGB 编码存储，因此写入前需做 Linear→sRGB 编码，
-        # 否则拾色器里选的 7F7F7F 会变成 373737。
-        w, h = settings.width, settings.height
-        pixels = np.empty(w * h * 4, dtype=np.float32)
-        r, g, b, a = settings.default_color
-        srgb = np.array([r, g, b], dtype=np.float32)
-        mask = srgb <= 0.0031308
-        srgb[mask] *= 12.92
-        srgb[~mask] = 1.055 * np.power(srgb[~mask], 1.0 / 2.4) - 0.055
-        pixels[0::4] = srgb[0]
-        pixels[1::4] = srgb[1]
-        pixels[2::4] = srgb[2]
-        pixels[3::4] = a
-        new_img.pixels.foreach_set(pixels)
-
-        # 4. 打包图像并设置 alpha 模式
-        new_img.alpha_mode = 'CHANNEL_PACKED'
-        new_img.pack()
-
-        # 5. 延迟添加节点：等对话框关闭后 cursor_location 才会更新
+        # 3. 延迟添加节点：等对话框关闭后 cursor_location 才会更新
         bpy.app.timers.register(_deferred_add_tex_node(name), first_interval=0.05)
 
-        color_hex = "#{:02x}{:02x}{:02x}".format(
-            int(round(srgb[0] * 255)), int(round(srgb[1] * 255)), int(round(srgb[2] * 255)))
-        self.report({'INFO'}, f"已创建打包图像 '{name}' ({w}x{h}, 颜色: {color_hex})")
+        self.report({'INFO'}, f"已创建打包图像 '{name}' ({w}x{h})")
         return {'FINISHED'}
 
 
@@ -704,25 +836,46 @@ class XQFA_OT_add_packed_image_preset(bpy.types.Operator):
     bl_description = "把当前名称、分辨率、颜色保存为预设；名称相同则更新该预设"
     bl_options = {'REGISTER'}
 
+    node_name: StringProperty(default="")
+
     def execute(self, context):
-        settings = context.scene.xqfa_packed_image_settings
-        presets = context.scene.xqfa_packed_image_presets
-        name = settings.image_name or "NewPacked"
+        scene = context.scene
+        presets = scene.xqfa_packed_image_presets
+        if self.node_name:
+            tree = _tree_containing_node(context, self.node_name)
+            node = tree.nodes.get(self.node_name) if tree is not None else None
+            if node is None:
+                return {'CANCELLED'}
+            name = node.image_name or "NewPacked"
+            width = height = node.size
+            color = node.color
+            rows = _ensure_node_channel_rows(node)
+        else:
+            settings = scene.xqfa_packed_image_settings
+            name = settings.image_name or "NewPacked"
+            width = settings.width
+            height = settings.height
+            color = settings.default_color
+            rows = _ensure_packed_image_rows(scene)
 
         # 以名称为唯一标识：同名预设直接更新
         for preset in presets:
             if preset.name == name:
-                preset.width = settings.width
-                preset.height = settings.height
-                preset.color = settings.default_color
+                preset.width = width
+                preset.height = height
+                preset.color = color
+                _copy_rows_to_preset(rows, preset)
+                _save_presets(scene)
                 self.report({'INFO'}, f"已更新预设 '{name}'")
                 return {'FINISHED'}
 
         preset = presets.add()
         preset.name = name
-        preset.width = settings.width
-        preset.height = settings.height
-        preset.color = settings.default_color
+        preset.width = width
+        preset.height = height
+        preset.color = color
+        _copy_rows_to_preset(rows, preset)
+        _save_presets(scene)
         self.report({'INFO'}, f"已添加预设 '{name}'")
         return {'FINISHED'}
 
@@ -735,12 +888,14 @@ class XQFA_OT_apply_packed_image_preset(bpy.types.Operator):
     bl_options = {'REGISTER'}
 
     preset_index: IntProperty(default=-1)
+    node_name: StringProperty(default="")
 
     def invoke(self, context, event):
         if event.shift:
             presets = context.scene.xqfa_packed_image_presets
             if 0 <= self.preset_index < len(presets):
                 presets.remove(self.preset_index)
+                _save_presets(context.scene)
                 self.report({'INFO'}, "已删除预设")
             return {'FINISHED'}
         return self.execute(context)
@@ -750,11 +905,25 @@ class XQFA_OT_apply_packed_image_preset(bpy.types.Operator):
         if not (0 <= self.preset_index < len(presets)):
             return {'CANCELLED'}
         preset = presets[self.preset_index]
-        settings = context.scene.xqfa_packed_image_settings
-        settings.image_name = preset.name
-        settings.width = preset.width
-        settings.height = preset.height
-        settings.default_color = preset.color
+
+        if self.node_name:
+            tree = _tree_containing_node(context, self.node_name)
+            node = tree.nodes.get(self.node_name) if tree is not None else None
+            if node is None:
+                return {'CANCELLED'}
+            node.image_name = preset.name
+            node.size = min(preset.width, preset.height)
+            node.color = preset.color
+            rows = _ensure_node_channel_rows(node)
+        else:
+            settings = context.scene.xqfa_packed_image_settings
+            settings.image_name = preset.name
+            settings.width = preset.width
+            settings.height = preset.height
+            settings.default_color = preset.color
+            rows = _ensure_packed_image_rows(context.scene)
+
+        _apply_preset_rows(preset, rows)
         return {'FINISHED'}
 
 
@@ -780,13 +949,24 @@ class XQFA_OT_remove_packed_image_preset(bpy.types.Operator):
     bl_description = "删除名称与当前图像名称一致的预设；也可以 Shift+点击预设按钮删除"
     bl_options = {'REGISTER'}
 
+    node_name: StringProperty(default="")
+
     def execute(self, context):
-        settings = context.scene.xqfa_packed_image_settings
         presets = context.scene.xqfa_packed_image_presets
+        if self.node_name:
+            tree = _tree_containing_node(context, self.node_name)
+            node = tree.nodes.get(self.node_name) if tree is not None else None
+            if node is None:
+                return {'CANCELLED'}
+            target_name = node.image_name
+        else:
+            target_name = context.scene.xqfa_packed_image_settings.image_name
+
         for index, preset in enumerate(presets):
-            if preset.name == settings.image_name:
+            if preset.name == target_name:
                 preset_name = preset.name
                 presets.remove(index)
+                _save_presets(context.scene)
                 self.report({'INFO'}, f"已删除预设 '{preset_name}'")
                 return {'FINISHED'}
         self.report({'WARNING'}, "当前名称没有对应的预设")
@@ -873,6 +1053,929 @@ class XQFA_OT_duplicate_packed_image(bpy.types.Operator):
 
         self.report({'INFO'}, f"已复制图像 '{src_img.name}' 为打包图像 '{name}' ({w}x{h})")
         return {'FINISHED'}
+
+
+# ---------------------------------------------------------------- 通道合成
+
+
+class XQFA_ChannelPackRow(PropertyGroup):
+    """通道合成的一行：输出通道对应的来源图像节点与通道"""
+    source_node: StringProperty(
+        name="来源节点",
+        default="",
+        description="来源图像纹理节点的名称",
+    )
+
+    channel: EnumProperty(
+        name="通道",
+        items=_CHANNEL_ITEMS,
+        default='R',
+        description="从来源图像中取用的通道",
+    )
+
+    invert: BoolProperty(
+        name="反转",
+        default=False,
+        description="反转该通道（通常用于反转法线 Y）",
+    )
+
+
+class XQFA_ChannelPackPresetRow(PropertyGroup):
+    """通道合成预设中的一行"""
+    source_node: StringProperty(default="")
+    channel: EnumProperty(items=_CHANNEL_ITEMS, default='R')
+    invert: BoolProperty(default=False)
+
+
+class XQFA_ChannelPackPreset(PropertyGroup):
+    """通道合成的参数预设"""
+    name: StringProperty(
+        name="图像名称",
+        default="ChannelPack",
+    )
+
+    rows: CollectionProperty(type=XQFA_ChannelPackPresetRow)
+
+
+class XQFA_ChannelPackSettings(PropertyGroup):
+    """通道合成的当前参数"""
+    image_name: StringProperty(
+        name="图像名称",
+        default="ChannelPack",
+        description="合成图像的名称",
+    )
+
+
+def _ensure_channel_pack_rows(scene):
+    """保证场景中有固定的 R/G/B/A 四行"""
+    rows = scene.xqfa_channel_pack_rows
+    if len(rows) != len(_CHANNEL_LEVELS):
+        rows.clear()
+        for level in _CHANNEL_LEVELS:
+            row = rows.add()
+            row.channel = level
+    return rows
+
+
+def _channel_pack_tree(context):
+    """当前节点编辑器正在编辑的树，找不到时退回活动材质的节点树"""
+    space = getattr(context, 'space_data', None)
+    if space is not None and getattr(space, 'type', '') == 'NODE_EDITOR':
+        tree = getattr(space, 'edit_tree', None)
+        if tree is not None:
+            return tree
+    obj = getattr(context, 'active_object', None)
+    mat = obj.active_material if obj is not None else None
+    if mat is not None and mat.use_nodes:
+        return mat.node_tree
+    return None
+
+
+def _image_source_nodes(tree):
+    if tree is None:
+        return []
+    return [n for n in tree.nodes if n.type == 'TEX_IMAGE' and n.image is not None]
+
+
+def _channel_pack_source_label(tree, row):
+    if tree is not None and row.source_node:
+        node = tree.nodes.get(row.source_node)
+        if node is not None and node.type == 'TEX_IMAGE' and node.image is not None:
+            return node.image.name
+    return "选择图像"
+
+
+def _read_source_channel(tree, row, width, height):
+    """读取某一行来源图像指定通道的像素；无有效来源时返回 None"""
+    node = tree.nodes.get(row.source_node) if (tree is not None and row.source_node) else None
+    if node is None or node.type != 'TEX_IMAGE' or node.image is None:
+        return None
+    image = node.image
+    src_w, src_h = image.size
+    if src_w <= 0 or src_h <= 0:
+        return None
+
+    channels = image.channels
+    buffer = np.empty(src_w * src_h * channels, dtype=np.float32)
+    image.pixels.foreach_get(buffer)
+    data = buffer.reshape(src_h, src_w, channels)
+
+    level_index = {'R': 0, 'G': 1, 'B': 2, 'A': 3}.get(row.channel, 0)
+    if level_index >= channels:
+        # 来源没有该通道：RGB 补 0，A 补 1
+        src = np.ones((src_h, src_w), dtype=np.float32) if level_index == 3 else \
+            np.zeros((src_h, src_w), dtype=np.float32)
+    else:
+        src = data[:, :, level_index]
+
+    if row.invert:
+        src = 1.0 - src
+
+    # 与输出分辨率不一致时用最近邻缩放
+    if src_w != width or src_h != height:
+        ys = (np.arange(height, dtype=np.int64) * src_h // height).clip(0, src_h - 1)
+        xs = (np.arange(width, dtype=np.int64) * src_w // width).clip(0, src_w - 1)
+        src = src[np.ix_(ys, xs)]
+    return src.astype(np.float32, copy=False)
+
+
+def _build_channel_pack_image(tree, rows, image_name):
+    """按四行设置合成打包图像；成功返回 (图像名, 来源节点名列表)，否则 None"""
+    sources = []
+    for row in rows:
+        node = tree.nodes.get(row.source_node) if row.source_node else None
+        if (node is not None and node.type == 'TEX_IMAGE' and node.image is not None and
+                node.image.size[0] > 0 and node.image.size[1] > 0):
+            sources.append((row, node))
+    if not sources:
+        return None
+
+    width = max(node.image.size[0] for _, node in sources)
+    height = max(node.image.size[1] for _, node in sources)
+    rgba = np.zeros((height, width, 4), dtype=np.float32)
+    rgba[:, :, 3] = 1.0
+    for index, row in enumerate(rows):
+        data = _read_source_channel(tree, row, width, height)
+        if data is not None:
+            rgba[:, :, index] = data
+
+    name = image_name or "ChannelPack"
+    base_name = name
+    idx = 1
+    while bpy.data.images.get(name):
+        name = f"{base_name}.{idx:03d}"
+        idx += 1
+
+    image = bpy.data.images.new(name=name, width=width, height=height, alpha=True)
+    image.colorspace_settings.name = 'Non-Color'
+    image.pixels.foreach_set(rgba.ravel())
+    image.alpha_mode = 'CHANNEL_PACKED'
+    image.pack()
+    return name, [node.name for _, node in sources]
+
+
+def _deferred_add_channel_pack_node(img_name, anchor_names):
+    """延迟在节点编辑器中创建图像纹理节点，放在来源/活动节点的右侧"""
+    def _deferred():
+        for area in bpy.context.screen.areas:
+            if area.type != 'NODE_EDITOR':
+                continue
+            node_space = None
+            for space in area.spaces:
+                if space.type == 'NODE_EDITOR':
+                    node_space = space
+            if node_space is None:
+                continue
+
+            tree = getattr(node_space, 'edit_tree', None)
+            if tree is None:
+                obj = bpy.context.active_object
+                mat = obj.active_material if obj is not None else None
+                if mat is None or not mat.use_nodes:
+                    return None
+                tree = mat.node_tree
+
+            tex_node = tree.nodes.new('ShaderNodeTexImage')
+            tex_node.image = bpy.data.images.get(img_name)
+
+            # 位置：活动节点右侧；没有活动节点则放在最后一个来源节点右侧
+            anchor = tree.nodes.active
+            if anchor is None:
+                for node_name in anchor_names:
+                    anchor = tree.nodes.get(node_name)
+                    if anchor is not None:
+                        break
+            dpi = bpy.context.preferences.system.dpi / 72.0
+            if anchor is not None:
+                loc = getattr(anchor, 'location_absolute', anchor.location)
+                node_width = anchor.dimensions.x / dpi
+                if node_width <= 0.0:
+                    node_width = 160.0
+                tex_node.location = (loc.x + node_width + 60.0, loc.y)
+            else:
+                tex_node.location = node_space.cursor_location
+
+            for node in tree.nodes:
+                node.select = False
+            tex_node.select = True
+            tree.nodes.active = tex_node
+            area.tag_redraw()
+            return None
+        return None
+
+    return _deferred
+
+
+def _image_node_at_window_pos(context, mouse_x, mouse_y):
+    """按窗口坐标查找节点编辑器中的图像纹理节点"""
+    window = context.window
+    if window is None:
+        return None
+    dpi = context.preferences.system.dpi / 72.0
+    for area in window.screen.areas:
+        if area.type != 'NODE_EDITOR':
+            continue
+        region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+        space = next((s for s in area.spaces if s.type == 'NODE_EDITOR'), None)
+        if region is None or space is None:
+            continue
+        if not (region.x <= mouse_x < region.x + region.width and
+                region.y <= mouse_y < region.y + region.height):
+            continue
+        tree = getattr(space, 'edit_tree', None)
+        if tree is None:
+            continue
+        try:
+            space.cursor_location_from_region(mouse_x - region.x, mouse_y - region.y)
+        except (AttributeError, RuntimeError):
+            continue
+        point_x, point_y = space.cursor_location
+
+        hits = []
+        for node in tree.nodes:
+            if node.type != 'TEX_IMAGE' or node.hide or node.image is None:
+                continue
+            loc = getattr(node, 'location_absolute', node.location)
+            width = node.dimensions.x / dpi
+            height = node.dimensions.y / dpi
+            if loc.x <= point_x <= loc.x + width and loc.y - height <= point_y <= loc.y:
+                dist = abs(point_x - (loc.x + width / 2)) + abs(point_y - (loc.y - height / 2))
+                hits.append((dist, node))
+        if not hits:
+            continue
+        hits.sort(key=lambda item: item[0])
+        return hits[0][1]
+    return None
+
+
+class XQFA_OT_pick_channel_pack_source(bpy.types.Operator):
+    """用吸管在节点编辑器中点击一个图像纹理节点作为来源"""
+    bl_idname = "xqfa.pick_channel_pack_source"
+    bl_label = "吸取图像节点"
+    bl_description = "在节点编辑器中点击一个带图像的纹理节点"
+    bl_options = {'REGISTER'}
+
+    row_index: IntProperty(default=0, min=0, max=3)
+
+    def invoke(self, context, event):
+        _ensure_channel_pack_rows(context.scene)
+        context.window.cursor_modal_set('EYEDROPPER')
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type == 'ESC' or event.type == 'RIGHTMOUSE':
+            context.window.cursor_modal_restore()
+            return {'CANCELLED'}
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            node = _image_node_at_window_pos(context, event.mouse_x, event.mouse_y)
+            context.window.cursor_modal_restore()
+            if node is None:
+                self.report({'WARNING'}, "请点击一个带图像的纹理节点")
+                return {'CANCELLED'}
+            rows = _ensure_channel_pack_rows(context.scene)
+            if 0 <= self.row_index < len(rows):
+                rows[self.row_index].source_node = node.name
+            for area in context.window.screen.areas:
+                area.tag_redraw()
+            return {'FINISHED'}
+        return {'RUNNING_MODAL'}
+
+
+class XQFA_OT_set_channel_pack_source(bpy.types.Operator):
+    """把某一行来源设为指定节点"""
+    bl_idname = "xqfa.set_channel_pack_source"
+    bl_label = "来源图像"
+    bl_options = {'REGISTER'}
+
+    row_index: IntProperty(default=0, min=0, max=3)
+    node_name: StringProperty(default="")
+
+    def execute(self, context):
+        rows = _ensure_channel_pack_rows(context.scene)
+        if not (0 <= self.row_index < len(rows)):
+            return {'CANCELLED'}
+        rows[self.row_index].source_node = self.node_name
+        return {'FINISHED'}
+
+
+class XQFA_OT_select_channel_pack_source(bpy.types.Operator):
+    """下拉选择来源图像节点"""
+    bl_idname = "xqfa.select_channel_pack_source"
+    bl_label = "选择来源图像"
+    bl_options = {'REGISTER'}
+
+    row_index: IntProperty(default=0, min=0, max=3)
+
+    def invoke(self, context, event):
+        tree = _channel_pack_tree(context)
+        nodes = _image_source_nodes(tree)
+        row_index = self.row_index
+
+        def draw_menu(menu, _context):
+            layout = menu.layout
+            if not nodes:
+                layout.label(text="节点树中没有图像纹理节点", icon='INFO')
+            for node in nodes:
+                op = layout.operator(
+                    XQFA_OT_set_channel_pack_source.bl_idname,
+                    text=f"{node.image.name}  ({node.name})",
+                )
+                op.row_index = row_index
+                op.node_name = node.name
+            layout.separator()
+            op = layout.operator(XQFA_OT_set_channel_pack_source.bl_idname, text="清除来源")
+            op.row_index = row_index
+            op.node_name = ""
+
+        context.window_manager.popup_menu(draw_menu, title="选择图像节点")
+        return {'FINISHED'}
+
+
+class XQFA_OT_add_channel_pack_preset(bpy.types.Operator):
+    """把当前通道合成参数保存为预设（同名预设会被更新）"""
+    bl_idname = "xqfa.add_channel_pack_preset"
+    bl_label = "保存为预设"
+    bl_description = "保存当前的四行通道设置；名称相同则更新该预设"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        scene = context.scene
+        settings = scene.xqfa_channel_pack_settings
+        presets = scene.xqfa_channel_pack_presets
+        rows = _ensure_channel_pack_rows(scene)
+        name = settings.image_name or "ChannelPack"
+
+        preset = None
+        for item in presets:
+            if item.name == name:
+                preset = item
+                break
+        if preset is None:
+            preset = presets.add()
+            preset.name = name
+
+        preset.rows.clear()
+        for row in rows:
+            preset_row = preset.rows.add()
+            preset_row.source_node = row.source_node
+            preset_row.channel = row.channel
+            preset_row.invert = row.invert
+        self.report({'INFO'}, f"已保存预设 '{name}'")
+        return {'FINISHED'}
+
+
+class XQFA_OT_apply_channel_pack_preset(bpy.types.Operator):
+    """点击应用预设；Shift+点击删除该预设"""
+    bl_idname = "xqfa.apply_channel_pack_preset"
+    bl_label = "应用预设"
+    bl_description = "点击应用此预设；Shift+点击删除此预设"
+    bl_options = {'REGISTER'}
+
+    preset_index: IntProperty(default=-1)
+
+    def invoke(self, context, event):
+        if event.shift:
+            presets = context.scene.xqfa_channel_pack_presets
+            if 0 <= self.preset_index < len(presets):
+                presets.remove(self.preset_index)
+                self.report({'INFO'}, "已删除预设")
+            return {'FINISHED'}
+        return self.execute(context)
+
+    def execute(self, context):
+        scene = context.scene
+        presets = scene.xqfa_channel_pack_presets
+        if not (0 <= self.preset_index < len(presets)):
+            return {'CANCELLED'}
+        preset = presets[self.preset_index]
+        scene.xqfa_channel_pack_settings.image_name = preset.name
+        rows = _ensure_channel_pack_rows(scene)
+        for index, row in enumerate(rows):
+            if index < len(preset.rows):
+                preset_row = preset.rows[index]
+                row.source_node = preset_row.source_node
+                row.channel = preset_row.channel
+                row.invert = preset_row.invert
+            else:
+                row.source_node = ""
+                row.channel = _CHANNEL_LEVELS[index]
+                row.invert = False
+        return {'FINISHED'}
+
+
+class XQFA_OT_remove_channel_pack_preset(bpy.types.Operator):
+    """删除名称与当前一致的通道合成预设"""
+    bl_idname = "xqfa.remove_channel_pack_preset"
+    bl_label = "删除预设"
+    bl_description = "删除名称与当前图像名称一致的预设；也可以 Shift+点击预设按钮删除"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        scene = context.scene
+        settings = scene.xqfa_channel_pack_settings
+        presets = scene.xqfa_channel_pack_presets
+        for index, preset in enumerate(presets):
+            if preset.name == settings.image_name:
+                preset_name = preset.name
+                presets.remove(index)
+                self.report({'INFO'}, f"已删除预设 '{preset_name}'")
+                return {'FINISHED'}
+        self.report({'WARNING'}, "当前名称没有对应的预设")
+        return {'CANCELLED'}
+
+
+class XQFA_OT_channel_pack(bpy.types.Operator):
+    """把多个图像节点的通道合成为一张打包图像"""
+    bl_idname = "xqfa.channel_pack"
+    bl_label = "通道合成"
+    bl_description = "按 R/G/B/A 四行选取来源图像与通道，合成打包图像并在节点右侧生成图像纹理节点"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.active_object is not None and
+                context.active_object.active_material is not None)
+
+    def invoke(self, context, event):
+        _ensure_channel_pack_rows(context.scene)
+        return context.window_manager.invoke_props_dialog(self, width=400)
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        settings = scene.xqfa_channel_pack_settings
+        presets = scene.xqfa_channel_pack_presets
+        rows = _ensure_channel_pack_rows(scene)
+        tree = _channel_pack_tree(context)
+
+        layout.prop(settings, 'image_name', text="")
+
+        for index, row in enumerate(rows):
+            row_ui = layout.row(align=True)
+            row_ui.label(text=_CHANNEL_LEVELS[index])
+            op = row_ui.operator(XQFA_OT_pick_channel_pack_source.bl_idname, text="", icon='EYEDROPPER')
+            op.row_index = index
+            op = row_ui.operator(
+                XQFA_OT_select_channel_pack_source.bl_idname,
+                text=_channel_pack_source_label(tree, row),
+            )
+            op.row_index = index
+            row_ui.prop(row, 'channel', text="")
+            row_ui.prop(row, 'invert', text="反转")
+
+        # 输出分辨率提示（取来源图像的最大分辨率）
+        sizes = []
+        if tree is not None:
+            for row in rows:
+                node = tree.nodes.get(row.source_node) if row.source_node else None
+                if node is not None and node.type == 'TEX_IMAGE' and node.image is not None:
+                    sizes.append(tuple(node.image.size))
+        sizes = [size for size in sizes if size[0] > 0 and size[1] > 0]
+        if sizes:
+            layout.label(text=f"输出分辨率: {max(s[0] for s in sizes)} x {max(s[1] for s in sizes)}")
+        else:
+            layout.label(text="请至少选择一个来源图像", icon='INFO')
+
+        # 预设（与新建打包图像一致）
+        active_index = -1
+        for index, preset in enumerate(presets):
+            if preset.name == settings.image_name:
+                active_index = index
+                break
+
+        preset_row = layout.row(align=True)
+        preset_row.label(text="预设")
+        preset_row.operator(XQFA_OT_add_channel_pack_preset.bl_idname, text="", icon='ADD')
+        remove_col = preset_row.row(align=True)
+        remove_col.enabled = active_index != -1
+        remove_col.operator(XQFA_OT_remove_channel_pack_preset.bl_idname, text="", icon='REMOVE')
+
+        if len(presets) == 0:
+            layout.label(text="点击 + 保存当前参数为预设", icon='INFO')
+        else:
+            grid = layout.grid_flow(row_major=True, columns=3, even_columns=True, even_rows=True, align=True)
+            for index, preset in enumerate(presets):
+                op = grid.operator(
+                    XQFA_OT_apply_channel_pack_preset.bl_idname,
+                    text=preset.name,
+                    translate=False,
+                    depress=(index == active_index),
+                )
+                op.preset_index = index
+
+    def execute(self, context):
+        scene = context.scene
+        settings = scene.xqfa_channel_pack_settings
+        rows = _ensure_channel_pack_rows(scene)
+        tree = _channel_pack_tree(context)
+        if tree is None:
+            self.report({'ERROR'}, "找不到可用的节点树")
+            return {'CANCELLED'}
+
+        result = _build_channel_pack_image(tree, rows, settings.image_name)
+        if result is None:
+            self.report({'ERROR'}, "请至少选择一个来源图像节点")
+            return {'CANCELLED'}
+        name, anchor_names = result
+        image = bpy.data.images.get(name)
+
+        bpy.app.timers.register(
+            _deferred_add_channel_pack_node(name, anchor_names), first_interval=0.05)
+
+        self.report({'INFO'}, f"已合成打包图像 '{name}' ({image.size[0]}x{image.size[1]})")
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------- 通道合成节点
+def _ensure_node_channel_rows(node):
+    rows = node.rows
+    if len(rows) != len(_CHANNEL_LEVELS):
+        rows.clear()
+        for level in _CHANNEL_LEVELS:
+            row = rows.add()
+            row.channel = level
+    return rows
+
+
+def _default_tex_node_width():
+    """图像纹理节点的默认宽度（用于让新建打包图像节点与其保持一致）"""
+    tree = bpy.data.node_groups.new("XQFA 宽度参考", 'ShaderNodeTree')
+    try:
+        return tree.nodes.new('ShaderNodeTexImage').width
+    finally:
+        bpy.data.node_groups.remove(tree)
+
+
+def _tree_containing_node(context, node_name):
+    """找到包含指定节点的节点树"""
+    space = getattr(context, 'space_data', None)
+    if space is not None and getattr(space, 'type', '') == 'NODE_EDITOR':
+        tree = getattr(space, 'edit_tree', None)
+        if tree is not None and tree.nodes.get(node_name) is not None:
+            return tree
+    for tree in bpy.data.node_groups:
+        if tree.nodes.get(node_name) is not None:
+            return tree
+    for mat in bpy.data.materials:
+        if mat.use_nodes and mat.node_tree.nodes.get(node_name) is not None:
+            return mat.node_tree
+    return None
+
+
+def _read_image_channel(image, channel, invert, width, height):
+    """读取图像指定通道的像素；无有效图像时返回 None"""
+    if image is None:
+        return None
+    src_w, src_h = image.size
+    if src_w <= 0 or src_h <= 0:
+        return None
+
+    channels = image.channels
+    buffer = np.empty(src_w * src_h * channels, dtype=np.float32)
+    image.pixels.foreach_get(buffer)
+    data = buffer.reshape(src_h, src_w, channels)
+
+    level_index = {'R': 0, 'G': 1, 'B': 2, 'A': 3}.get(channel, 0)
+    if level_index >= channels:
+        # 来源没有该通道：RGB 补 0，A 补 1
+        src = np.ones((src_h, src_w), dtype=np.float32) if level_index == 3 else \
+            np.zeros((src_h, src_w), dtype=np.float32)
+    else:
+        src = data[:, :, level_index]
+
+    if invert:
+        src = 1.0 - src
+
+    # 与输出分辨率不一致时用最近邻缩放
+    if src_w != width or src_h != height:
+        ys = (np.arange(height, dtype=np.int64) * src_h // height).clip(0, src_h - 1)
+        xs = (np.arange(width, dtype=np.int64) * src_w // width).clip(0, src_w - 1)
+        src = src[np.ix_(ys, xs)]
+    return src.astype(np.float32, copy=False)
+
+
+def _build_packed_image(rows, image_name, size, color):
+    """按通道行合成打包图像（对话框与节点共用）。
+
+    有来源图像时分辨率取来源最大宽高，否则使用 size×size；
+    未被通道行覆盖的像素/通道使用 color 填充。
+    成功返回 (图像名, 宽, 高)，否则 None。
+    """
+    used = [
+        row for row in rows
+        if row.image is not None and row.image.size[0] > 0 and row.image.size[1] > 0
+    ]
+    if used:
+        width = max(row.image.size[0] for row in used)
+        height = max(row.image.size[1] for row in used)
+    elif size > 0:
+        width = height = size
+    else:
+        return None
+
+    rgba = np.empty((height, width, 4), dtype=np.float32)
+    r, g, b, a = color
+    srgb = np.array([r, g, b], dtype=np.float32)
+    mask = srgb <= 0.0031308
+    srgb[mask] *= 12.92
+    srgb[~mask] = 1.055 * np.power(srgb[~mask], 1.0 / 2.4) - 0.055
+    rgba[:, :, 0] = srgb[0]
+    rgba[:, :, 1] = srgb[1]
+    rgba[:, :, 2] = srgb[2]
+    rgba[:, :, 3] = a
+
+    for index, row in enumerate(rows):
+        data = _read_image_channel(row.image, row.channel, row.invert, width, height)
+        if data is not None:
+            rgba[:, :, index] = data
+
+    name = image_name or "NewPacked"
+    base_name = name
+    idx = 1
+    while bpy.data.images.get(name):
+        name = f"{base_name}.{idx:03d}"
+        idx += 1
+
+    image = bpy.data.images.new(name=name, width=width, height=height, alpha=True)
+    image.pixels.foreach_set(rgba.ravel())
+    image.alpha_mode = 'CHANNEL_PACKED'
+    image.pack()
+    return name, width, height
+
+
+class XQFA_NodePackRow(PropertyGroup):
+    """新建打包图像节点的一行：来源图像、取用通道、是否反转"""
+    image: PointerProperty(name="图像", type=bpy.types.Image)
+    channel: EnumProperty(
+        name="通道",
+        items=_CHANNEL_ITEMS,
+        default='R',
+        description="从来源图像中取用的通道",
+    )
+    invert: BoolProperty(
+        name="反转",
+        default=False,
+        description="反转该通道（通常用于反转法线 Y）",
+    )
+
+
+class XQFA_NodeChannelPack(bpy.types.ShaderNodeCustomGroup):
+    """新建打包图像节点：按 R/G/B/A 四行把图像的通道合成为打包图像"""
+    bl_idname = "XQFA_NodeChannelPack"
+    bl_label = "新建打包图像"
+    bl_icon = 'NODE_COMPOSITING'
+
+    image_name: StringProperty(name="图像名称", default="PackedImage")
+    size: IntProperty(
+        name="分辨率",
+        default=1024,
+        min=4,
+        max=16384,
+        description="没有来源图像时输出图像的边长",
+    )
+    color: FloatVectorProperty(
+        name="颜色",
+        subtype='COLOR',
+        size=4,
+        default=(0.5, 0.5, 0.5, 1.0),
+        min=0.0,
+        max=1.0,
+        description="未被通道行覆盖的通道使用该颜色",
+    )
+    rows: CollectionProperty(type=XQFA_NodePackRow)
+
+    show_sources: BoolProperty(
+        name="通道来源",
+        default=True,
+        description="展开或折叠通道来源设置",
+    )
+
+    def init(self, context):
+        tree = bpy.data.node_groups.new("XQFA 新建打包图像", 'ShaderNodeTree')
+        self.node_tree = tree
+        self.width = _default_tex_node_width()
+        _ensure_node_channel_rows(self)
+
+    def copy(self, node):
+        if node.node_tree is not None:
+            self.node_tree = node.node_tree.copy()
+        _ensure_node_channel_rows(self)
+
+    def draw_buttons(self, context, layout):
+        rows = self.rows
+        if len(rows) != len(_CHANNEL_LEVELS):
+            layout.label(text="节点数据缺失，请重新添加节点", icon='ERROR')
+            return
+
+        layout.prop(self, 'image_name', text="")
+
+        has_sources = any(row.image is not None for row in rows)
+
+        # 分辨率快捷按钮（有来源图像时由来源决定，按钮置灰）
+        res_row = layout.row(align=True)
+        res_row.enabled = not has_sources
+        for size_value, label in _PACKED_IMAGE_RESOLUTIONS:
+            op = res_row.operator(
+                XQFA_OT_set_node_pack_resolution.bl_idname,
+                text=label,
+                depress=(not has_sources and self.size == size_value),
+            )
+            op.node_name = self.name
+            op.size = size_value
+
+        layout.prop(self, 'color', text="")
+
+        # 通道来源默认折叠（节点 UI 不支持 layout.panel，用属性控制）
+        toggle = layout.row(align=True)
+        toggle.prop(
+            self, 'show_sources',
+            text="通道来源",
+            icon='TRIA_DOWN' if self.show_sources else 'TRIA_RIGHT',
+            emboss=False,
+        )
+        if self.show_sources:
+            for index, row in enumerate(rows):
+                row_ui = layout.row(align=True)
+                row_ui.label(text="", icon=_CHANNEL_ICONS[index])
+                op = row_ui.operator(XQFA_OT_pick_pack_row_image.bl_idname, text="", icon='EYEDROPPER')
+                op.row_index = index
+                op.node_name = self.name
+                row_ui.template_ID(row, 'image', text="")
+                channel_col = row_ui.row(align=True)
+                channel_col.ui_units_x = 4.5
+                channel_col.prop(row, 'channel', text="")
+                row_ui.prop(row, 'invert', text="")
+
+            sizes = [
+                tuple(row.image.size) for row in rows
+                if row.image is not None and row.image.size[0] > 0 and row.image.size[1] > 0
+            ]
+            if sizes:
+                layout.label(text=f"来源分辨率: {max(s[0] for s in sizes)} x {max(s[1] for s in sizes)}")
+            else:
+                layout.label(text=f"分辨率: {self.size} x {self.size}")
+
+        # 预设（与对话框共用同一份预设数据）
+        presets = context.scene.xqfa_packed_image_presets
+        active_index = -1
+        for index, preset in enumerate(presets):
+            if preset.name == self.image_name:
+                active_index = index
+                break
+
+        preset_row = layout.row(align=True)
+        preset_row.label(text="预设")
+        op = preset_row.operator(XQFA_OT_add_packed_image_preset.bl_idname, text="", icon='ADD')
+        op.node_name = self.name
+        remove_col = preset_row.row(align=True)
+        remove_col.enabled = active_index >= 0
+        op = remove_col.operator(XQFA_OT_remove_packed_image_preset.bl_idname, text="", icon='REMOVE')
+        op.node_name = self.name
+
+        if presets:
+            _draw_preset_grid(layout, presets, active_index, self.name)
+
+        btn = layout.row(align=True)
+        btn.operator(
+            XQFA_OT_cp_node_generate.bl_idname,
+            text="生成图像节点",
+            icon='IMAGE_DATA',
+        ).node_name = self.name
+
+
+class XQFA_OT_pick_pack_row_image(bpy.types.Operator):
+    """用吸管在节点编辑器中点击图像纹理节点，取其图像作为来源"""
+    bl_idname = "xqfa.pick_pack_row_image"
+    bl_label = "吸取图像"
+    bl_description = "在节点编辑器中点击一个带图像的纹理节点"
+    bl_options = {'REGISTER'}
+
+    row_index: IntProperty(default=0, min=0, max=3)
+    node_name: StringProperty(default="")
+
+    def invoke(self, context, event):
+        context.window.cursor_modal_set('EYEDROPPER')
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type == 'ESC' or event.type == 'RIGHTMOUSE':
+            context.window.cursor_modal_restore()
+            return {'CANCELLED'}
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            picked = _image_node_at_window_pos(context, event.mouse_x, event.mouse_y)
+            context.window.cursor_modal_restore()
+            if picked is None or picked.image is None:
+                self.report({'WARNING'}, "请点击一个带图像的纹理节点")
+                return {'CANCELLED'}
+            if self.node_name:
+                tree = _tree_containing_node(context, self.node_name)
+                node = tree.nodes.get(self.node_name) if tree is not None else None
+                rows = node.rows if node is not None else None
+            else:
+                rows = _ensure_packed_image_rows(context.scene)
+            if rows is not None and 0 <= self.row_index < len(rows):
+                rows[self.row_index].image = picked.image
+            for area in context.window.screen.areas:
+                area.tag_redraw()
+            return {'FINISHED'}
+        return {'RUNNING_MODAL'}
+
+
+class XQFA_OT_set_node_pack_resolution(bpy.types.Operator):
+    """设置新建打包图像节点的分辨率（无来源图像时生效）"""
+    bl_idname = "xqfa.set_node_pack_resolution"
+    bl_label = "分辨率"
+    bl_options = {'REGISTER'}
+
+    node_name: StringProperty(default="")
+    size: IntProperty(default=1024, min=4, max=16384)
+
+    def execute(self, context):
+        tree = _tree_containing_node(context, self.node_name)
+        node = tree.nodes.get(self.node_name) if tree is not None else None
+        if node is None:
+            return {'CANCELLED'}
+        node.size = self.size
+        return {'FINISHED'}
+
+
+class XQFA_OT_cp_node_generate(bpy.types.Operator):
+    """按四行设置合成打包图像，并生成图像纹理节点"""
+    bl_idname = "xqfa.cp_node_generate"
+    bl_label = "生成图像"
+    bl_description = "合成打包图像，并把图像纹理节点放在该节点右侧"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    node_name: StringProperty(default="")
+
+    def execute(self, context):
+        tree = _tree_containing_node(context, self.node_name)
+        node = tree.nodes.get(self.node_name) if tree is not None else None
+        if node is None:
+            self.report({'ERROR'}, "找不到新建打包图像节点")
+            return {'CANCELLED'}
+
+        rows = _ensure_node_channel_rows(node)
+        result = _build_packed_image(rows, node.image_name, node.size, node.color)
+        if result is None:
+            self.report({'ERROR'}, "无法创建图像：请检查分辨率设置")
+            return {'CANCELLED'}
+        image_name, image_w, image_h = result
+        image = bpy.data.images.get(image_name)
+
+        # 外部图像纹理节点：放在该节点右侧
+        tex_node = tree.nodes.new('ShaderNodeTexImage')
+        tex_node.image = image
+        dpi = context.preferences.system.dpi / 72.0
+        loc = getattr(node, 'location_absolute', node.location)
+        node_width = node.dimensions.x / dpi
+        if node_width <= 0.0:
+            node_width = _default_tex_node_width()
+        tex_node.location = (loc.x + node_width + 80.0, loc.y)
+
+        for other in tree.nodes:
+            other.select = False
+        tex_node.select = True
+        tree.nodes.active = tex_node
+
+        self.report({'INFO'}, f"已合成打包图像 '{image_name}' ({image.size[0]}x{image.size[1]})")
+        return {'FINISHED'}
+
+
+class XQFA_OT_add_channel_pack_node(bpy.types.Operator):
+    """在当前材质节点树中添加新建打包图像节点"""
+    bl_idname = "xqfa.add_channel_pack_node"
+    bl_label = "新建打包图像（节点）"
+    bl_description = "添加新建打包图像节点：按 RGBA 四行选择图像通道并生成打包图像"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        space = getattr(context, 'space_data', None)
+        return (space is not None and getattr(space, 'type', '') == 'NODE_EDITOR' and
+                getattr(space, 'tree_type', '') == 'ShaderNodeTree' and
+                getattr(space, 'edit_tree', None) is not None)
+
+    def execute(self, context):
+        bpy.ops.node.add_node(
+            'INVOKE_DEFAULT', type=XQFA_NodeChannelPack.bl_idname, use_transform=True)
+        return {'FINISHED'}
+
+
+def draw_channel_pack_add_menu(self, context):
+    """在节点添加菜单中加入“新建打包图像”"""
+    space = getattr(context, 'space_data', None)
+    if space is None or getattr(space, 'type', '') != 'NODE_EDITOR':
+        return
+    if getattr(space, 'tree_type', '') != 'ShaderNodeTree':
+        return
+    layout = self.layout
+    layout.separator()
+    props = layout.operator("node.add_node", text="新建打包图像", icon='NODE_COMPOSITING')
+    props.type = XQFA_NodeChannelPack.bl_idname
+    props.use_transform = True
 
 
 class XQFA_OT_extract_id_masks(bpy.types.Operator):
@@ -1360,6 +2463,7 @@ class XQFA_PT_material_tools(bpy.types.Panel):
         col.operator(XQFA_OT_ensure_material.bl_idname, icon='MATERIAL_DATA')
         col.operator(XQFA_OT_viewer_to_material.bl_idname, icon='IMAGE_DATA')
         col.operator(XQFA_OT_create_packed_image.bl_idname, icon='ADD')
+        col.operator(XQFA_OT_add_channel_pack_node.bl_idname, icon='NODE_COMPOSITING')
         col.operator(XQFA_OT_duplicate_packed_image.bl_idname, icon='COPYDOWN')
         col.operator(XQFA_OT_extract_id_masks.bl_idname, icon='FILTER')
         col.operator(XQFA_OT_set_image_rgba.bl_idname, icon='COLOR')
@@ -1369,6 +2473,7 @@ class XQFA_PT_material_tools(bpy.types.Panel):
 
 classes = (
     XQFA_PackedImageSettings,
+    XQFA_PackedImagePresetRow,
     XQFA_PackedImagePreset,
     XQFA_OT_detect_normal_format,
     XQFA_OT_ensure_material,
@@ -1380,6 +2485,23 @@ classes = (
     XQFA_OT_set_packed_image_resolution,
     XQFA_OT_swap_nodes,
     XQFA_OT_duplicate_packed_image,
+    XQFA_ChannelPackRow,
+    XQFA_ChannelPackPresetRow,
+    XQFA_ChannelPackPreset,
+    XQFA_ChannelPackSettings,
+    XQFA_OT_pick_channel_pack_source,
+    XQFA_OT_set_channel_pack_source,
+    XQFA_OT_select_channel_pack_source,
+    XQFA_OT_add_channel_pack_preset,
+    XQFA_OT_apply_channel_pack_preset,
+    XQFA_OT_remove_channel_pack_preset,
+    XQFA_OT_channel_pack,
+    XQFA_NodePackRow,
+    XQFA_NodeChannelPack,
+    XQFA_OT_cp_node_generate,
+    XQFA_OT_pick_pack_row_image,
+    XQFA_OT_set_node_pack_resolution,
+    XQFA_OT_add_channel_pack_node,
     XQFA_OT_extract_id_masks,
     XQFA_OT_set_image_rgba,
     XQFA_OT_external_edit_image,
@@ -1394,10 +2516,24 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.xqfa_packed_image_settings = PointerProperty(type=XQFA_PackedImageSettings)
     bpy.types.Scene.xqfa_packed_image_presets = CollectionProperty(type=XQFA_PackedImagePreset)
+    bpy.types.Scene.xqfa_packed_image_rows = CollectionProperty(type=XQFA_NodePackRow)
+    bpy.types.Scene.xqfa_channel_pack_settings = PointerProperty(type=XQFA_ChannelPackSettings)
+    bpy.types.Scene.xqfa_channel_pack_rows = CollectionProperty(type=XQFA_ChannelPackRow)
+    bpy.types.Scene.xqfa_channel_pack_presets = CollectionProperty(type=XQFA_ChannelPackPreset)
+
+    # 预设来自插件目录的 JSON 文件：载入现有场景，并在打开工程后同步
+    for scene in bpy.data.scenes:
+        _load_presets(scene)
+    if _load_presets_all_scenes not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_load_presets_all_scenes)
     try:
         bpy.types.NODE_MT_context_menu.append(draw_external_edit_menu)
     except RuntimeError:
         # 热重载时菜单项可能已存在
+        pass
+    try:
+        bpy.types.NODE_MT_add.append(draw_channel_pack_add_menu)
+    except RuntimeError:
         pass
 
     # Shift+Ctrl+Alt+右键拖动：交换两个节点
@@ -1414,6 +2550,10 @@ def register():
 
 def unregister():
     global _swap_keymap
+    try:
+        bpy.app.handlers.load_post.remove(_load_presets_all_scenes)
+    except ValueError:
+        pass
     _remove_swap_overlay()
     if _swap_keymap is not None:
         keymap, keymap_item = _swap_keymap
@@ -1428,11 +2568,31 @@ def unregister():
         # 热重载时菜单项可能已被移除
         pass
     try:
+        bpy.types.NODE_MT_add.remove(draw_channel_pack_add_menu)
+    except RuntimeError:
+        pass
+    try:
         del bpy.types.Scene.xqfa_packed_image_settings
     except AttributeError:
         pass
     try:
         del bpy.types.Scene.xqfa_packed_image_presets
+    except AttributeError:
+        pass
+    try:
+        del bpy.types.Scene.xqfa_packed_image_rows
+    except AttributeError:
+        pass
+    try:
+        del bpy.types.Scene.xqfa_channel_pack_settings
+    except AttributeError:
+        pass
+    try:
+        del bpy.types.Scene.xqfa_channel_pack_rows
+    except AttributeError:
+        pass
+    try:
+        del bpy.types.Scene.xqfa_channel_pack_presets
     except AttributeError:
         pass
     for cls in reversed(classes):

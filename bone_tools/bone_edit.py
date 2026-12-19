@@ -144,10 +144,47 @@ class O_BoneAllConnect(bpy.types.Operator):
 
 ########################## Divider ##########################
 
-class O_BoneMoveTailToChild(bpy.types.Operator):
+def _snap_direction_to_axis(direction):
+    """把方向吸附到最近的坐标主轴（±X / ±Y / ±Z），与 UE Format 重定向的 make_axis_vector 一致"""
+    vec = Vector((0.0, 0.0, 0.0))
+    x, y, z = direction
+
+    if abs(x) > abs(y):
+        if abs(x) > abs(z):
+            vec.x = 1.0 if x >= 0 else -1.0
+        else:
+            vec.z = 1.0 if z >= 0 else -1.0
+    elif abs(y) > abs(z):
+        vec.y = 1.0 if y >= 0 else -1.0
+    else:
+        vec.z = 1.0 if z >= 0 else -1.0
+
+    return vec
+
+
+def _bone_depth(bone):
+    """骨骼在骨架中的层级深度（父骨先于子骨处理，叶子骨才能读到父骨重定向后的方向）"""
+    depth = 0
+    parent = bone.parent
+    while parent:
+        depth += 1
+        parent = parent.parent
+    return depth
+
+
+def _rotate_bone_to_direction(bone, local_target):
+    """只把骨骼 Y 轴旋到局部目标方向，保持头部位置与长度不变"""
+    delta = Vector((0.0, 1.0, 0.0)).rotation_difference(local_target)
+    bone.matrix = bone.matrix @ delta.to_matrix().to_4x4()
+
+
+class O_BoneReorient(bpy.types.Operator):
     bl_idname = "xqfa.move_tail_to_child"
-    bl_label = "选中骨骼尾部-->子级平均/父级矩阵"
-    bl_description = "将选中骨骼的尾部移动到其选中子级头部的平均位置；或若无子级，使用父级矩阵但不移动头部"
+    bl_label = "重定向骨骼"
+    bl_description = (
+        "参考 UE Format 重定向：有子骨时朝子骨平均方向旋转并吸附到最近主轴，长度取子骨平均距离；"
+        "叶子骨朝向对齐父骨；只旋转朝向，不移动头部"
+    )
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -163,135 +200,114 @@ class O_BoneMoveTailToChild(bpy.types.Operator):
         if context.mode != 'EDIT_ARMATURE':
             self.report({'WARNING'}, "必须在骨骼编辑模式下运行此操作")
             return {'CANCELLED'}
-        
+
         # 获取骨架对象
         armature_obj = context.object
         if not armature_obj or armature_obj.type != 'ARMATURE':
             self.report({'WARNING'}, "未选择骨架对象")
             return {'CANCELLED'}
-        
+
         # 根据骨架名称生成1-9的数字
         def get_theme_number_from_name(name):
             # 计算名称的简单哈希值
             hash_value = 0
             for char in name:
                 # 使用一个相对较小的乘数来避免溢出，并保持简单的分布
-                hash_value = (hash_value * 31 + ord(char)) % 10000 
+                hash_value = (hash_value * 31 + ord(char)) % 10000
             return (hash_value % 9) + 1  # 确保在1-9范围内
-        
+
         theme_number = get_theme_number_from_name(armature_obj.name)
         theme_name = f"THEME0{theme_number}"
-        
+
         # 获取当前选中的骨骼
         selected_bones = context.selected_editable_bones
-        
+
         if not selected_bones:
             self.report({'WARNING'}, "没有选中任何骨骼")
             return {'CANCELLED'}
-        
+
         # 创建选中骨骼名称的集合，用于快速查找
         selected_bone_names = {bone.name for bone in selected_bones}
-        
-        # 获取骨架的世界变换矩阵
-        armature_matrix = armature_obj.matrix_world
-        armature_matrix_inv = armature_matrix.inverted()
-        
-        # 记录成功操作的骨骼
-        moved_bones = []
-        rotated_bones = []
-        
-        # 遍历所有选中的骨骼
-        for bone in selected_bones:
-            # --- 逻辑 1: 移动尾部到子级平均头部位置 ---
-            children = bone.children
-            
-            # 找到在选中范围内的子级
-            selected_children = [child for child in children if child.name in selected_bone_names]
-            
-            if selected_children:
-                # 计算所有选中子级头部的世界坐标系平均位置
-                head_sum_world = Vector((0.0, 0.0, 0.0))
-                for child in selected_children:
-                    head_sum_world += armature_matrix @ child.head
-                
-                # 平均世界位置
-                avg_child_head_world = head_sum_world / len(selected_children)
-                
-                # 当前骨骼尾部的世界坐标
-                bone_tail_world = armature_matrix @ bone.tail
-                
-                # 计算在世界坐标系中的移动向量
-                move_vector_world = avg_child_head_world - bone_tail_world
-                
-                # 执行移动操作（只移动尾部）
-                
-                # 1. 恢复选择状态，确保只有当前骨骼的尾部被选中
-                bpy.ops.armature.select_all(action='DESELECT')
-                bone.select = True
-                bone.select_head = False
-                bone.select_tail = True
-                
-                # 2. 设置当前骨骼为活动骨骼
-                context.view_layer.objects.active = armature_obj
-                armature_obj.data.edit_bones.active = bone
-                
-                # 3. 使用transform.translate来移动尾部（在世界坐标系中）
-                bpy.ops.transform.translate(value=move_vector_world)
-                
-                moved_bones.append(bone)
 
-            # --- 逻辑 2: 无子级时，继承父级的矩阵但不移动头部 ---
-            elif not children and bone.parent:
-                parent_bone = bone.parent
-                
-                # 获取父级骨骼的局部矩阵
-                parent_matrix = parent_bone.matrix
-                
-                # 创建一个新的矩阵，继承父级的旋转和缩放，但保持当前骨骼的头部位置
-                new_bone_matrix = parent_matrix.to_3x3().to_4x4() # 只取旋转和缩放部分
-                
-                # 保持当前的头部位置
-                # 当前头部在骨架坐标系下的坐标
-                bone_head_local = bone.head
-                
-                # 将头部坐标赋值给新矩阵的平移分量
-                new_bone_matrix.translation = bone_head_local
-                
-                # 赋值给骨骼矩阵
-                bone.matrix = new_bone_matrix
-                
-                rotated_bones.append(bone)
-                
-        
-        # 恢复原始选择状态
-        bpy.ops.armature.select_all(action='DESELECT')
-        for bone in selected_bones:
-            bone.select = True
-            bone.select_head = True
-            bone.select_tail = True
-        
-        # 将成功移动的骨骼添加到骨骼集合中
-        all_operated_bones = moved_bones + rotated_bones
+        # 跳过 socket 骨，并按层级从浅到深处理（叶子骨需要读取父骨重定向后的方向）
+        bones = sorted(
+            (bone for bone in selected_bones if not bone.get("is_socket")),
+            key=_bone_depth,
+        )
+
+        # 记录成功操作的骨骼
+        reoriented_bones = []
+        inherited_bones = []
+
+        # 遍历所有选中的骨骼
+        for bone in bones:
+            # 排除 socket 子骨，与 UE Format 重定向保持一致
+            children = [child for child in bone.children if not child.get("is_socket")]
+
+            # --- 逻辑 1: 有子骨时，朝向子骨平均方向并吸附到最近主轴 ---
+            if children:
+                # 优先使用被选中的子骨，没有则使用全部子骨
+                selected_children = [child for child in children if child.name in selected_bone_names]
+                used_children = selected_children or children
+
+                # 子骨头部在本骨局部坐标系下的平均位置（等价 UE Format 对 orig_loc 的平均）
+                matrix_inv = bone.matrix.inverted()
+                avg_child_pos = Vector((0.0, 0.0, 0.0))
+                avg_child_length = 0.0
+                for child in used_children:
+                    local_child_pos = matrix_inv @ child.head
+                    avg_child_pos += local_child_pos
+                    avg_child_length += local_child_pos.length
+
+                avg_child_pos /= len(used_children)
+                avg_child_length /= len(used_children)
+
+                if avg_child_pos.length < 1e-6:
+                    continue
+
+                _rotate_bone_to_direction(bone, _snap_direction_to_axis(avg_child_pos))
+                bone.length = max(0.01, avg_child_length)
+                reoriented_bones.append(bone)
+                continue
+
+            # --- 逻辑 2: 叶子骨，朝向对齐父骨（父骨方向已吸附） ---
+            parent_bone = bone.parent
+            if not parent_bone or parent_bone.get("is_socket"):
+                continue
+
+            parent_dir = parent_bone.tail - parent_bone.head
+            if parent_dir.length < 1e-6:
+                continue
+
+            local_target = bone.matrix.to_3x3().inverted() @ parent_dir
+            if local_target.length < 1e-6:
+                continue
+
+            _rotate_bone_to_direction(bone, local_target.normalized())
+            inherited_bones.append(bone)
+
+        # 将成功处理的骨骼添加到骨骼集合中
+        all_operated_bones = reoriented_bones + inherited_bones
         if all_operated_bones:
             # get-or-create "骨骼操作"骨骼集合，避免集合不存在时报错
             operated_collection = armature_obj.data.collections.get(XQFA_COLLECTION_NAME)
             if not operated_collection:
                 operated_collection = armature_obj.data.collections.new(XQFA_COLLECTION_NAME)
-            
+
             # 将成功操作的骨骼添加到集合并设置颜色
             for bone in all_operated_bones:
                 operated_collection.assign(bone)
                 bone.color.palette = theme_name
-            
+
             info_msg = (
                 f"成功操作 {len(all_operated_bones)} 个骨骼。 "
-                f"{len(moved_bones)} 个骨骼尾部已对齐到选中子级平均头部； "
-                f"{len(rotated_bones)} 个骨骼已继承父级矩阵 (无子级)。"
+                f"{len(reoriented_bones)} 个骨骼已按子骨平均方向重定向； "
+                f"{len(inherited_bones)} 个叶子骨已对齐父骨朝向。"
             )
             self.report({'INFO'}, info_msg)
         else:
             self.report({'WARNING'}, "没有符合条件的骨骼可以操作")
-        
+
         return {'FINISHED'}
 
 
@@ -431,7 +447,7 @@ class P_BoneEdit(bpy.types.Panel):
             row.operator(O_BoneAllConnect.bl_idname, text=O_BoneAllConnect.bl_label)
 
             row = col.row(align=True)
-            row.operator(O_BoneMoveTailToChild.bl_idname, text=O_BoneMoveTailToChild.bl_label, icon='BONE_DATA')
+            row.operator(O_BoneReorient.bl_idname, text=O_BoneReorient.bl_label, icon='BONE_DATA')
 
             row = col.row(align=True)
             row.operator(O_BoneStraightenTwist.bl_idname, text=O_BoneStraightenTwist.bl_label, icon='DRIVER_ROTATIONAL_DIFFERENCE')
@@ -504,7 +520,7 @@ classes = (
     O_BoneEditUpRight,
     O_BoneConnect,
     O_BoneAllConnect,
-    O_BoneMoveTailToChild,
+    O_BoneReorient,
     O_BoneStraightenTwist,
     O_BoneEditCopyPaste,
     P_BoneEdit,

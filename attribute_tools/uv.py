@@ -1,6 +1,7 @@
 # type: ignore
 import bpy
 import bmesh
+import bisect
 import mathutils
 from mathutils import Vector
 import math
@@ -581,12 +582,177 @@ class XQFA_OT_OctahedralUV(bpy.types.Operator):
         
         return True
 
+class _UnionFind:
+    """并查集（路径压缩）"""
+
+    __slots__ = ('_parent',)
+
+    def __init__(self, items=()):
+        self._parent = {item: item for item in items}
+
+    def add(self, item):
+        self._parent.setdefault(item, item)
+
+    def find(self, item):
+        parent = self._parent
+        root = item
+        while parent[root] != root:
+            root = parent[root]
+        while parent[item] != item:
+            nxt = parent[item]
+            parent[item] = root
+            item = nxt
+        return root
+
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self._parent[ra] = rb
+
+
+def _collect_uv_islands(obj):
+    """收集物体的活动UV访问器与UV孤岛分组
+
+    返回 (uv_get, uv_set, loop_vert, loop_selected, islands, island_faces, commit)；
+    没有活动UV层时返回 None。
+    uv_get(loop_idx) 返回可读写的UV向量，uv_set(loop_idx, u, v) 写入UV，
+    loop_vert(loop_idx) 返回loop所属顶点索引，loop_selected(loop_idx) 返回该UV点是否选中，
+    islands 为 {根节点: [loop_idx, ...]}，island_faces 为 {根节点: [face_loops, ...]}，
+    commit() 负责编辑模式下的数据写回。
+    """
+    mesh = obj.data
+    # 编辑模式下 mesh 的UV层数据为空（数据在BMesh中），需要使用bmesh访问
+    if obj.mode == 'EDIT':
+        bm = bmesh.from_edit_mesh(mesh)
+        uv_bm_layer = bm.loops.layers.uv.active
+        if uv_bm_layer is None:
+            return None
+        # Blender 5.x 的 bm.loops 不可迭代，通过 face.loops 枚举所有loop
+        bm.faces.ensure_lookup_table()
+        bm.verts.ensure_lookup_table()
+        all_loops = []
+        face_loop_groups = []
+        for face in bm.faces:
+            ids = []
+            for loop in face.loops:
+                ids.append(len(all_loops))
+                all_loops.append(loop)
+            face_loop_groups.append(ids)
+        num_loops = len(all_loops)
+
+        def uv_get(idx):
+            return all_loops[idx][uv_bm_layer].uv
+
+        def uv_set(idx, u, v):
+            all_loops[idx][uv_bm_layer].uv = (u, v)
+
+        def loop_vert(idx):
+            return all_loops[idx].vert.index
+
+        def loop_selected(idx):
+            loop = all_loops[idx]
+            return loop.uv_select_vert or loop.uv_select_edge or loop.face.select or loop.vert.select
+
+        # 默认参数持有 bm 引用，避免函数返回后 BMesh 被回收导致 BMLoop 引用失效
+        def commit(bm=bm, mesh=mesh):
+            bmesh.update_edit_mesh(mesh)
+    else:
+        uv_layer = mesh.uv_layers.active
+        if uv_layer is None:
+            return None
+        uv_data = uv_layer.data
+
+        def uv_get(idx):
+            return uv_data[idx].uv
+
+        def uv_set(idx, u, v):
+            uv_data[idx].uv = (u, v)
+
+        def loop_vert(idx):
+            return mesh.loops[idx].vertex_index
+
+        def loop_selected(idx):
+            # 物体模式下没有UV选择状态
+            return False
+
+        def commit():
+            pass
+
+        face_loop_groups = [
+            list(range(poly.loop_start, poly.loop_start + poly.loop_total))
+            for poly in mesh.polygons
+        ]
+        num_loops = len(mesh.loops)
+
+    # 同一顶点的所有loop（用顶点索引作键）
+    vert_loops = {}
+    for i in range(num_loops):
+        vert_loops.setdefault(loop_vert(i), []).append(i)
+
+    # 收集UV孤岛：通过面的连接性分组
+    uf = _UnionFind(range(num_loops))
+    # 同一个面的loop属于同一孤岛
+    for loops in face_loop_groups:
+        for a, b in zip(loops, loops[1:]):
+            uf.union(a, b)
+
+    # 共享相同UV坐标（同一顶点+相同UV位置）的loop也属于同一孤岛
+    for loop_ids in vert_loops.values():
+        groups = []
+        for lid in loop_ids:
+            uv = uv_get(lid)
+            for group in groups:
+                ref_uv = uv_get(group[0])
+                if abs(uv.x - ref_uv.x) < 1e-6 and abs(uv.y - ref_uv.y) < 1e-6:
+                    group.append(lid)
+                    break
+            else:
+                groups.append([lid])
+        for group in groups:
+            for a, b in zip(group, group[1:]):
+                uf.union(a, b)
+
+    # 按根节点分组得到孤岛与孤岛内的面
+    islands = {}
+    for i in range(num_loops):
+        islands.setdefault(uf.find(i), []).append(i)
+
+    island_faces = {}
+    for loops in face_loop_groups:
+        if loops:
+            island_faces.setdefault(uf.find(loops[0]), []).append(loops)
+
+    return uv_get, uv_set, loop_vert, loop_selected, islands, island_faces, commit
+
+
 class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
-    """将选中物体的活动UV中每个孤岛缩放至0-1范围"""
+    """将选中物体的活动UV中每个孤岛归一化至0-1范围"""
     bl_idname = "xqfa.scale_uv_islands"
     bl_label = "UV孤岛归一化"
-    bl_description = "将选中物体的活动UV中每个孤岛独立缩放至0-1范围"
+    bl_description = "将选中物体的活动UV中每个孤岛归一化至0-1范围，可选择不同归一化方式"
     bl_options = {'REGISTER', 'UNDO'}
+
+    mode: bpy.props.EnumProperty(
+        name="方式",
+        items=[
+            ('BBOX', "整体归一化", "将每个孤岛的UV包围框直接缩放至0-1范围"),
+            ('BAND', "自适应条带聚类", "按UV面拓扑自适应划分水平微元，微元内归一化到0-1"),
+            ('SECTION', "连续截面归一化", "按每个v高度的横向截面范围连续归一化到0-1"),
+        ],
+        default='SECTION',
+    )
+
+    uniform_x: bpy.props.BoolProperty(
+        name="横向均匀分布",
+        description="微元内横向均匀分布到0-1；取消勾选则保持微元内相对分布",
+        default=False,
+    )
+
+    selected_only: bpy.props.BoolProperty(
+        name="仅选中孤岛",
+        description="仅处理UV编辑器中选中了UV点的孤岛，未选中的孤岛保持不变（仅编辑模式有效）",
+        default=False,
+    )
 
     @classmethod
     def poll(cls, context):
@@ -630,6 +796,297 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
             uv.x = (uv.x - min_u) / range_u
             uv.y = (uv.y - min_v) / range_v
 
+    @staticmethod
+    def _strip_rows(coords, loop_indices, face_loops, loop_vert, row_ratio=0.35):
+        """按UV面拓扑自适应划分水平微元
+
+        面内更偏横向的边（du-dv更大）视为同一微元的横边：三角形取最横向的一条边，
+        四边形取两组对边中更横向的一组，因此可处理倾斜行而不依赖v坐标间隙；
+        其他多边形回退到斜率比例判断。
+        """
+        uf = _UnionFind(loop_vert(idx) for idx in loop_indices)
+
+        for loops in face_loops:
+            count = len(loops)
+            if count < 2:
+                continue
+            edges = []
+            for k in range(count):
+                a = loops[k]
+                b = loops[(k + 1) % count]
+                u0, v0 = coords[a]
+                u1, v1 = coords[b]
+                du = abs(u1 - u0)
+                dv = abs(v1 - v0)
+                edges.append((a, b, du, dv, du - dv))
+            if count == 3:
+                e = max(edges, key=lambda item: (item[4], -item[3]))
+                selected = (e,)
+            elif count == 4:
+                score_a = edges[0][4] + edges[2][4]
+                score_b = edges[1][4] + edges[3][4]
+                selected = (edges[0], edges[2]) if score_a >= score_b else (edges[1], edges[3])
+            else:
+                max_dv = max(item[3] for item in edges)
+                if max_dv <= 1e-9:
+                    continue
+                selected = [e for e in edges if e[3] <= row_ratio * max_dv and e[3] <= e[2]]
+            for e in selected:
+                uf.union(loop_vert(e[0]), loop_vert(e[1]))
+
+        rows = {}
+        for idx in loop_indices:
+            rows.setdefault(uf.find(loop_vert(idx)), []).append(idx)
+        return list(rows.values())
+
+    @staticmethod
+    def _section_map_u(coords, loop_indices, face_loops, eps=1e-9):
+        """按每个v高度的横向截面范围连续映射到0-1"""
+        v_levels = []
+        for v in sorted({coords[i][1] for i in loop_indices}):
+            if v_levels and v - v_levels[-1] <= eps:
+                continue
+            v_levels.append(v)
+
+        def level_of(v):
+            pos = bisect.bisect_left(v_levels, v)
+            if pos >= len(v_levels):
+                return len(v_levels) - 1
+            if pos > 0 and abs(v - v_levels[pos - 1]) <= abs(v_levels[pos] - v):
+                return pos - 1
+            return pos
+
+        left = [math.inf] * len(v_levels)
+        right = [-math.inf] * len(v_levels)
+        for idx in loop_indices:
+            u, v = coords[idx]
+            li = level_of(v)
+            if u < left[li]:
+                left[li] = u
+            if u > right[li]:
+                right[li] = u
+        for loops in face_loops:
+            count = len(loops)
+            for k in range(count):
+                u0, v0 = coords[loops[k]]
+                u1, v1 = coords[loops[(k + 1) % count]]
+                if abs(v1 - v0) <= eps:
+                    continue
+                vmin = min(v0, v1)
+                vmax = max(v0, v1)
+                start = bisect.bisect_left(v_levels, vmin - eps)
+                end = bisect.bisect_right(v_levels, vmax + eps)
+                for li in range(start, end):
+                    t = (v_levels[li] - v0) / (v1 - v0)
+                    t = max(0.0, min(1.0, t))
+                    u = u0 + (u1 - u0) * t
+                    if u < left[li]:
+                        left[li] = u
+                    if u > right[li]:
+                        right[li] = u
+
+        new_u = {}
+        for idx in loop_indices:
+            u, v = coords[idx]
+            li = level_of(v)
+            span = right[li] - left[li]
+            new_u[idx] = 0.5 if span <= eps else (u - left[li]) / span
+        return new_u
+
+    @staticmethod
+    def _uniform_grid_u(loop_indices, face_loops, rows, ref_coords, group_ratio=0.25, eps=1e-9):
+        """按列对齐的全局均匀网格横向分布到0-1
+
+        1. 行内按参考U排序，横向过近的点（间距不超过面参考宽度的group_ratio）合并为同一组，
+           避免把原本挨在一起的点拆开；
+        2. 只对UV面相邻的行做保序匹配（DP，跳过代价为典型列距的0.35倍），把对应点组连成列，
+           避免不同分支的行之间错配或逐行累积出虚假列；
+        3. 按列的平均参考U排序，列序均匀分布到0-1，相邻行同一列保持同一U，
+           行内点不会相对邻行错位，窄分支也保持原有横向位置而不被强行拉满。
+        """
+        spans = []
+        for loops in face_loops:
+            us = [ref_coords[idx][0] for idx in loops]
+            spans.append(max(us) - min(us))
+        spans.sort()
+        all_us = [ref_coords[idx][0] for idx in loop_indices]
+        fallback_u = max(all_us) - min(all_us) if all_us else 0.0
+        ref_u = spans[len(spans) // 2] if spans else fallback_u
+        if ref_u <= eps:
+            ref_u = fallback_u
+        group_tol = ref_u * group_ratio
+
+        loop_row = {}
+        for ri, idxs in enumerate(rows):
+            for idx in idxs:
+                loop_row[idx] = ri
+
+        row_groups = []
+        group_u = []
+        group_loops = []
+        for idxs in rows:
+            ordered = sorted(idxs, key=lambda i: ref_coords[i][0])
+            groups = []
+            for idx in ordered:
+                u = ref_coords[idx][0]
+                if groups and abs(u - groups[-1][-1][0]) <= group_tol:
+                    groups[-1].append((u, idx))
+                else:
+                    groups.append([(u, idx)])
+            ids = []
+            for group in groups:
+                group_u.append(sum(item[0] for item in group) / len(group))
+                group_loops.append([item[1] for item in group])
+                ids.append(len(group_u) - 1)
+            row_groups.append(ids)
+
+        # 行相邻关系由UV面决定，避免按v排序后不同分支的行被错配
+        row_mean_v = [
+            sum(ref_coords[i][1] for i in idxs) / len(idxs) if idxs else 0.0
+            for idxs in rows
+        ]
+        adjacency = set()
+        for loops in face_loops:
+            rs = []
+            for idx in loops:
+                r = loop_row.get(idx)
+                if r is not None and r not in rs:
+                    rs.append(r)
+            if len(rs) < 2:
+                continue
+            if len(rs) > 2:
+                rs.sort(key=lambda ri: row_mean_v[ri])
+            for k in range(len(rs) - 1):
+                adjacency.add((rs[k], rs[k + 1]))
+
+        spacings = []
+        for ids in row_groups:
+            for k in range(len(ids) - 1):
+                spacings.append(group_u[ids[k + 1]] - group_u[ids[k]])
+        spacings.sort()
+        spacing = spacings[len(spacings) // 2] if spacings else 1.0
+        skip_cost = spacing * 0.35
+
+        uf = _UnionFind(range(len(group_u)))
+
+        inf = float('inf')
+        for r1, r2 in adjacency:
+            ids1 = row_groups[r1]
+            ids2 = row_groups[r2]
+            n1, n2 = len(ids1), len(ids2)
+            if n1 == 0 or n2 == 0:
+                continue
+            u1 = [group_u[g] for g in ids1]
+            u2 = [group_u[g] for g in ids2]
+            dp = [[inf] * (n2 + 1) for _ in range(n1 + 1)]
+            choice = [[None] * (n2 + 1) for _ in range(n1 + 1)]
+            dp[0][0] = 0.0
+            for i in range(n1 + 1):
+                for j in range(n2 + 1):
+                    cur = dp[i][j]
+                    if cur == inf:
+                        continue
+                    if i < n1 and j < n2:
+                        cost = cur + abs(u1[i] - u2[j])
+                        if cost < dp[i + 1][j + 1]:
+                            dp[i + 1][j + 1] = cost
+                            choice[i + 1][j + 1] = (i, j, True)
+                    if i < n1:
+                        cost = cur + skip_cost
+                        if cost < dp[i + 1][j]:
+                            dp[i + 1][j] = cost
+                            choice[i + 1][j] = (i, j, False)
+                    if j < n2:
+                        cost = cur + skip_cost
+                        if cost < dp[i][j + 1]:
+                            dp[i][j + 1] = cost
+                            choice[i][j + 1] = (i, j, False)
+            i, j = n1, n2
+            while i > 0 or j > 0:
+                pi, pj, matched = choice[i][j]
+                if matched:
+                    uf.union(ids1[pi], ids2[pj])
+                i, j = pi, pj
+
+        columns = {}
+        for g in range(len(group_u)):
+            columns.setdefault(uf.find(g), []).append(g)
+        col_mean = {root: sum(group_u[g] for g in gs) / len(gs) for root, gs in columns.items()}
+        ordered = sorted(columns, key=col_mean.get)
+        col_count = len(ordered)
+        col_u = {
+            root: 0.5 if col_count == 1 else ci / (col_count - 1)
+            for ci, root in enumerate(ordered)
+        }
+
+        new_u = {}
+        for g, loops in enumerate(group_loops):
+            u_new = col_u[uf.find(g)]
+            for idx in loops:
+                new_u[idx] = u_new
+        return new_u
+
+    @staticmethod
+    def normalize_island_by_mode(uv_get, uv_set, loop_vert, loop_indices, face_loops, mode='BAND', uniform_x=True, eps=1e-9):
+        """按水平微元方式把一个UV孤岛归一化到0-1
+
+        mode: BAND 自适应条带聚类 / SECTION 连续截面归一化。
+        两种方式都按UV面拓扑划分水平微元；
+        uniform_x 为True时使用列对齐的全局均匀网格分布（SECTION按连续截面归一化后的U确定列顺序），
+        为False时BAND保持微元内相对分布线性归一化、SECTION直接使用连续截面归一化结果。
+        最后按孤岛整体Y包围框把V归一化到0-1。退化的孤岛不处理，返回False。
+        """
+        coords = {}
+        min_u = min_v = float('inf')
+        max_u = max_v = float('-inf')
+        for idx in loop_indices:
+            uv = uv_get(idx)
+            coords[idx] = (uv.x, uv.y)
+            if uv.x < min_u:
+                min_u = uv.x
+            if uv.x > max_u:
+                max_u = uv.x
+            if uv.y < min_v:
+                min_v = uv.y
+            if uv.y > max_v:
+                max_v = uv.y
+
+        if (max_u - min_u) < 1e-8:
+            # 没有横向宽度，无法横向展开
+            return False
+
+        rows = XQFA_OT_ScaleUVIslands._strip_rows(coords, loop_indices, face_loops, loop_vert)
+        if mode == 'SECTION':
+            section_u = XQFA_OT_ScaleUVIslands._section_map_u(coords, loop_indices, face_loops, eps)
+            if uniform_x:
+                ref_coords = {idx: (section_u[idx], coords[idx][1]) for idx in loop_indices}
+                new_u = XQFA_OT_ScaleUVIslands._uniform_grid_u(loop_indices, face_loops, rows, ref_coords, eps=eps)
+            else:
+                new_u = section_u
+        elif uniform_x:
+            new_u = XQFA_OT_ScaleUVIslands._uniform_grid_u(loop_indices, face_loops, rows, coords, eps=eps)
+        else:
+            # BAND 且不勾选横向均匀分布：保持微元内相对分布线性归一化到0-1
+            # 保持微元内相对分布，线性归一化到0-1
+            new_u = {}
+            for idxs in rows:
+                row_us = [coords[idx][0] for idx in idxs]
+                row_min = min(row_us)
+                row_max = max(row_us)
+                span = row_max - row_min
+                for idx in idxs:
+                    u = coords[idx][0]
+                    new_u[idx] = 0.5 if span <= eps else (u - row_min) / span
+
+        # 整体Y范围归一化到0-1
+        range_v = max_v - min_v
+        if range_v < 1e-8:
+            range_v = 1.0
+
+        for idx, (u, v) in coords.items():
+            uv_set(idx, new_u[idx], (v - min_v) / range_v)
+        return True
+
     def execute(self, context):
         selected_objects = [obj for obj in context.selected_objects if obj.type == 'MESH']
 
@@ -640,118 +1097,37 @@ class XQFA_OT_ScaleUVIslands(bpy.types.Operator):
         total_islands = 0
 
         for obj in selected_objects:
-            mesh = obj.data
-            # 编辑模式下 mesh 的UV层数据为空（数据在BMesh中），需要使用bmesh访问
-            use_edit = (obj.mode == 'EDIT')
+            if self.selected_only and obj.mode != 'EDIT':
+                self.report({'WARNING'}, f"物体 {obj.name} 不在编辑模式，无法获取UV选中状态，已跳过")
+                continue
+            collected = _collect_uv_islands(obj)
+            if collected is None:
+                self.report({'WARNING'}, f"物体 {obj.name} 没有活动UV层，已跳过")
+                continue
+            uv_get, uv_set, loop_vert, loop_selected, islands, island_faces, commit = collected
 
-            if use_edit:
-                bm = bmesh.from_edit_mesh(mesh)
-                uv_bm_layer = bm.loops.layers.uv.active
-                if uv_bm_layer is None:
-                    self.report({'WARNING'}, f"物体 {obj.name} 没有活动UV层，已跳过")
-                    continue
-                # Blender 5.x 的 bm.loops 不可迭代，通过 face.loops 枚举所有loop
-                bm.faces.ensure_lookup_table()
-                bm.verts.ensure_lookup_table()
-                all_loops = []
-                face_loop_groups = []
-                for face in bm.faces:
-                    ids = []
-                    for loop in face.loops:
-                        ids.append(len(all_loops))
-                        all_loops.append(loop)
-                    face_loop_groups.append(ids)
-                # 同一顶点的所有loop（用顶点索引作键）
-                vert_loops = {}
-                for i, loop in enumerate(all_loops):
-                    vert_loops.setdefault(loop.vert.index, []).append(i)
-                num_loops = len(all_loops)
-
-                def uv_get(idx):
-                    return all_loops[idx][uv_bm_layer].uv
-            else:
-                uv_layer = mesh.uv_layers.active
-                if uv_layer is None:
-                    self.report({'WARNING'}, f"物体 {obj.name} 没有活动UV层，已跳过")
-                    continue
-
-                def uv_get(idx):
-                    return uv_layer.data[idx].uv
-
-                face_loop_groups = []
-                for poly in mesh.polygons:
-                    face_loop_groups.append(list(range(poly.loop_start, poly.loop_start + poly.loop_total)))
-                vert_loops = {}
-                for loop in mesh.loops:
-                    vert_loops.setdefault(loop.vertex_index, []).append(loop.index)
-                num_loops = len(mesh.loops)
-
-            # 收集UV孤岛：通过面的连接性分组
-            # 使用并查集(Union-Find)来识别UV孤岛
-            parent = list(range(num_loops))
-
-            def find(x):
-                while parent[x] != x:
-                    parent[x] = parent[parent[x]]
-                    x = parent[x]
-                return x
-
-            def union(a, b):
-                ra, rb = find(a), find(b)
-                if ra != rb:
-                    parent[ra] = rb
-
-            # 同一个面的loop属于同一孤岛
-            for loops in face_loop_groups:
-                for i in range(len(loops) - 1):
-                    union(loops[i], loops[i + 1])
-
-            # 共享相同UV坐标（同一顶点+相同UV位置）的loop也属于同一孤岛
-            # 按顶点索引分组
-            for vi, loop_ids in vert_loops.items():
-                # 按UV位置分组（容差比较）
-                groups = []
-                for lid in loop_ids:
-                    uv = uv_get(lid)
-                    placed = False
-                    for group in groups:
-                        ref_uv = uv_get(group[0])
-                        if abs(uv.x - ref_uv.x) < 1e-6 and abs(uv.y - ref_uv.y) < 1e-6:
-                            group.append(lid)
-                            placed = True
-                            break
-                    if not placed:
-                        groups.append([lid])
-                # 同一UV位置的loops属于同一孤岛
-                for group in groups:
-                    for i in range(len(group) - 1):
-                        union(group[i], group[i + 1])
-
-            # 按根节点分组得到孤岛
-            islands = {}
-            for i in range(num_loops):
-                root = find(i)
-                if root not in islands:
-                    islands[root] = []
-                islands[root].append(i)
-
-            # 对每个孤岛计算边界框并缩放至0-1
             obj_island_count = 0
             for root, loop_indices in islands.items():
-                min_u, min_v, max_u, max_v = self.get_uv_island_bbox(uv_get, loop_indices)
-                # 跳过退化的孤岛
-                if (max_u - min_u) < 1e-8 and (max_v - min_v) < 1e-8:
+                if self.selected_only and not any(loop_selected(idx) for idx in loop_indices):
                     continue
-                self.scale_island_to_01(uv_get, loop_indices, min_u, min_v, max_u, max_v)
-                obj_island_count += 1
+                if self.mode == 'BBOX':
+                    # 对每个孤岛计算边界框并缩放至0-1
+                    min_u, min_v, max_u, max_v = self.get_uv_island_bbox(uv_get, loop_indices)
+                    # 跳过退化的孤岛
+                    if (max_u - min_u) < 1e-8 and (max_v - min_v) < 1e-8:
+                        continue
+                    self.scale_island_to_01(uv_get, loop_indices, min_u, min_v, max_u, max_v)
+                    obj_island_count += 1
+                else:
+                    face_loops = island_faces.get(root, [])
+                    if self.normalize_island_by_mode(uv_get, uv_set, loop_vert, loop_indices, face_loops, mode=self.mode, uniform_x=self.uniform_x):
+                        obj_island_count += 1
 
             total_islands += obj_island_count
-
-            if use_edit:
-                bmesh.update_edit_mesh(mesh)
+            commit()
 
         if total_islands > 0:
-            self.report({'INFO'}, f"已将 {total_islands} 个UV孤岛缩放至0-1范围")
+            self.report({'INFO'}, f"已将 {total_islands} 个UV孤岛归一化到0-1范围（{self.mode}）")
             return {'FINISHED'}
         else:
             self.report({'WARNING'}, "未找到可处理的UV孤岛")

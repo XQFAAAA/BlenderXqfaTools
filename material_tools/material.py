@@ -90,17 +90,22 @@ def _deferred_add_tex_node(img_name):
 
 
 # ---------------------------------------------------------------- 节点交换
-def _node_under_mouse(context, event):
+def _node_under_mouse(context, event, space=None, region=None):
     """返回节点编辑器中鼠标位置下的节点（忽略帧节点和隐藏节点）"""
-    space = context.space_data
+    space = space or context.space_data
     tree = getattr(space, 'edit_tree', None)
     if tree is None:
         return None
-    try:
-        space.cursor_location_from_region(event.mouse_region_x, event.mouse_region_y)
-    except (AttributeError, RuntimeError):
-        return None
-    mx, my = space.cursor_location
+    region = region or context.region
+    if region is not None and region.type == 'WINDOW':
+        # 直接由区域视图反算节点坐标，避免改动 space.cursor_location
+        mx, my = region.view2d.region_to_view(event.mouse_region_x, event.mouse_region_y)
+    else:
+        try:
+            space.cursor_location_from_region(event.mouse_region_x, event.mouse_region_y)
+        except (AttributeError, RuntimeError):
+            return None
+        mx, my = space.cursor_location
     dpi = bpy.context.preferences.system.dpi / 72.0
 
     hits = []
@@ -172,11 +177,11 @@ def _draw_polyline_2d(points, width, color):
     batch.draw(shader)
 
 
-def _node_region_bounds(context, node):
-    """节点外框在当前区域内的像素坐标"""
+def _node_region_bounds(region, node):
+    """节点外框在指定区域内的像素坐标"""
     dpi = bpy.context.preferences.system.dpi / 72.0
     loc = getattr(node, 'location_absolute', node.location)
-    view2d = context.region.view2d
+    view2d = region.view2d
     x1, y1 = view2d.view_to_region((loc.x + 1.0) * dpi, (loc.y + 1.0) * dpi, clip=False)
     x2, y2 = view2d.view_to_region(
         (loc.x + 1.0) * dpi + node.dimensions.x,
@@ -189,11 +194,12 @@ def _node_region_bounds(context, node):
 
 def _draw_swap_overlay(op):
     """拖动时绘制高亮轨迹与起止节点边框"""
-    context = bpy.context
-    area = context.area
-    if area is None or area.type != 'NODE_EDITOR':
+    area = getattr(op, '_area', None)
+    region = getattr(op, '_region', None)
+    if area is None or area.type != 'NODE_EDITOR' or region is None:
         return
-    tree = getattr(context.space_data, 'edit_tree', None)
+    space = area.spaces.active
+    tree = getattr(space, 'edit_tree', None)
     if tree is None or not hasattr(op, '_mouse_x'):
         return
 
@@ -205,7 +211,7 @@ def _draw_swap_overlay(op):
     for node in (start, target):
         if node is None:
             continue
-        x1, y1, x2, y2 = _node_region_bounds(context, node)
+        x1, y1, x2, y2 = _node_region_bounds(op._region, node)
         _draw_polyline_2d([(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)], 3.0, color)
 
     sx, sy = op._start_mouse
@@ -244,7 +250,10 @@ class XQFA_OT_swap_nodes(bpy.types.Operator):
         tree = space.edit_tree
         if tree is None or not tree.is_editable:
             return {'CANCELLED'}
-        node = _node_under_mouse(context, event)
+        self._area = context.area
+        self._region = context.region
+        self._space = space
+        node = _node_under_mouse(context, event, space, self._region)
         if node is None:
             return {'CANCELLED'}
 
@@ -254,26 +263,31 @@ class XQFA_OT_swap_nodes(bpy.types.Operator):
         self._mouse_x, self._mouse_y = self._start_mouse
         _add_swap_overlay(self)
         context.window_manager.modal_handler_add(self)
-        context.window.cursor_modal_set('CROSSHAIR')
-        context.area.tag_redraw()
+        if context.window is not None:
+            context.window.cursor_modal_set('CROSSHAIR')
+        if context.area is not None:
+            context.area.tag_redraw()
         return {'RUNNING_MODAL'}
 
     def _end_modal(self, context):
-        context.window.cursor_modal_restore()
+        if context.window is not None:
+            context.window.cursor_modal_restore()
         _remove_swap_overlay()
-        if context.area is not None:
-            context.area.tag_redraw()
+        area = context.area or getattr(self, '_area', None)
+        if area is not None:
+            area.tag_redraw()
 
     def modal(self, context, event):
         if event.type == 'MOUSEMOVE':
             self._mouse_x = event.mouse_region_x
             self._mouse_y = event.mouse_region_y
-            target = _node_under_mouse(context, event)
+            target = _node_under_mouse(context, event, self._space, self._region)
             self._target_name = (
                 target.name if target is not None and target.name != self._start_name else ''
             )
-            if context.area is not None:
-                context.area.tag_redraw()
+            area = context.area or getattr(self, '_area', None)
+            if area is not None:
+                area.tag_redraw()
             return {'RUNNING_MODAL'}
         if event.type == 'ESC' or event.type == 'WINDOW_DEACTIVATE':
             self._end_modal(context)
@@ -282,12 +296,11 @@ class XQFA_OT_swap_nodes(bpy.types.Operator):
             self._end_modal(context)
             if event.type != 'RIGHTMOUSE':
                 return {'CANCELLED'}
-            space = context.space_data
-            tree = space.edit_tree if space is not None else None
+            tree = getattr(self._space, 'edit_tree', None)
             if tree is None or not tree.is_editable:
                 return {'CANCELLED'}
             start = tree.nodes.get(getattr(self, '_start_name', ''))
-            target = _node_under_mouse(context, event)
+            target = _node_under_mouse(context, event, self._space, self._region)
             if start is None or target is None or target == start:
                 return {'CANCELLED'}
             _swap_nodes(tree, start, target)
@@ -2538,13 +2551,19 @@ def register():
 
     # Shift+Ctrl+Alt+右键拖动：交换两个节点
     global _swap_keymap
-    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    keyconfig = getattr(bpy.context.window_manager, 'keyconfigs', None)
+    keyconfig = keyconfig.addon if keyconfig is not None else None
     if keyconfig is not None:
         keymap = keyconfig.keymaps.new(name='Node Editor', space_type='NODE_EDITOR')
+        # 移除旧项，避免热重载后出现重复或失效的快捷键项
+        for item in list(keymap.keymap_items):
+            if item.idname == XQFA_OT_swap_nodes.bl_idname:
+                keymap.keymap_items.remove(item)
         keymap_item = keymap.keymap_items.new(
             XQFA_OT_swap_nodes.bl_idname, 'RIGHTMOUSE', 'PRESS',
             ctrl=True, shift=True, alt=True,
         )
+        keymap_item.active = True
         _swap_keymap = (keymap, keymap_item)
 
 

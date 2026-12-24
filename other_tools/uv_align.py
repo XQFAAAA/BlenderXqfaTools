@@ -6,11 +6,10 @@
 ① 在 3D 视图恰好选中 2 个网格物体（非活动=源模型，活动=目标模型），点击「确认并进入工作视图」
    · 源模型的活动 UV 作为参考 UV；目标模型的活动 UV 作为目标 UV（求解后直接原位修改，不新建输出层）
 ② 3D 视图自动拆为左右两个：左侧聚焦源模型（参考）、右侧聚焦目标模型（被修改）；两模型保持物体模式（实体着色 + 叠加层线框，沿用工程设置），左右视图通过各自的局部视图只显示自己一侧的模型；
-   下方两个面板转为无图片背景的 UV 观察区（左下=源 UV，右下=目标 UV），与上方 3D 视图构成四个工作区
+   各自的 UV 布局由插件直接绘制在 3D 视口正下方 1/3 区域
 ③ 左键点击网格表面 = 选中该面所在的 UV 孤岛（非点线面选择；左右各只能选一个孤岛）
-④ 左右都选好后点击视图底部【求解】或侧栏求解按钮 → 自动锚点 + 谐波求解 + 写入目标活动 UV
-⑤ 高级：自动锚点预计算、3D 双点手工锚点
-底部 UV 观察区与左右 3D 视图按处理状态隐藏显示：全部 / 未处理 / 已处理（点击 UV 区右上按钮或侧栏过滤按钮切换）
+④ 左右都选好后点击侧栏求解算法按钮 → 写入目标活动 UV
+孤岛显示过滤按处理状态隐藏显示：全部 / 未处理 / 已处理（侧栏过滤按钮切换）
 会话与锚点保存在场景自定义属性 xqfa_uv_align_session (JSON) 中，随 .blend 保存。
 """
 from contextlib import contextmanager, suppress
@@ -19,7 +18,6 @@ import importlib.util
 import json
 import math
 import os
-import time
 import traceback
 
 import blf
@@ -61,18 +59,43 @@ def _core():
 
 SESSION_KEY = "xqfa_uv_align_session"
 REV_KEY = "xqfa_uv_align_rev"
+_SEEN_REV = {}
+_SESSION_CACHE = {}
 
 
 def _load_session(scene):
+    if scene is None:
+        return None
+    try:
+        ptr = scene.as_pointer()
+        rev = int(scene.get(REV_KEY, 0))
+    except Exception:
+        ptr = None
+        rev = 0
     raw = scene.get(SESSION_KEY, "")
     if not raw:
+        if ptr is not None:
+            _SEEN_REV.pop(ptr, None)
+            _SESSION_CACHE.pop(ptr, None)
         return None
+    if ptr is not None:
+        cached = _SESSION_CACHE.get(ptr)
+        if cached is not None and cached[0] == rev:
+            return cached[1]
     try:
         sess = json.loads(raw)
     except Exception:
         return None
     if not isinstance(sess, dict) or not sess.get("src_obj"):
         return None
+    if ptr is not None:
+        prev = _SEEN_REV.get(ptr)
+        _SEEN_REV[ptr] = rev
+        _SESSION_CACHE[ptr] = (rev, sess)
+        if prev is not None and prev != rev:
+            # 求解/撤销/重做等使会话版本变化，同步失效几何与绘制缓存
+            _SIDE_CACHE.clear()
+            _clear_session_caches()
     return sess
 
 
@@ -80,6 +103,24 @@ def _save_session(scene, sess):
     sess["rev"] = int(sess.get("rev", 0)) + 1
     scene[SESSION_KEY] = json.dumps(sess, ensure_ascii=False)
     scene[REV_KEY] = sess["rev"]
+
+
+def _target_island_list(sess):
+    """目标模型（内部 src_*）当前选中的孤岛列表，支持 Shift 多选合并处理"""
+    if not isinstance(sess, dict):
+        return []
+    raw = sess.get("src_islands")
+    if raw is None:
+        raw = [sess.get("src_island", -1)]
+    out = []
+    for v in raw or []:
+        try:
+            i = int(v)
+        except Exception:
+            continue
+        if i >= 0 and i not in out:
+            out.append(i)
+    return out
 
 
 def _redraw_all():
@@ -233,30 +274,6 @@ def _ray_from_mouse(static, window, mx, my):
     return o, d.normalized()
 
 
-def _nearest_vertex(static, tri_verts, loc):
-    verts = static["aligned_src_verts"]
-    best_v = -1
-    best_d = 1e30
-    for v in tri_verts:
-        p = verts[v]
-        d = (p[0] - loc.x) ** 2 + (p[1] - loc.y) ** 2 + (p[2] - loc.z) ** 2
-        if d < best_d:
-            best_d = d
-            best_v = int(v)
-    return best_v
-
-
-def _target_uv_at(static, tri_verts, tri_uvs, tri_idx, loc):
-    a, b, c = tri_verts[tri_idx]
-    verts = static["tgt_verts"]
-    pa = Vector(verts[a])
-    pb = Vector(verts[b])
-    pc = Vector(verts[c])
-    w0, w1, w2 = _bary3(loc, pa, pb, pc)
-    ua, ub, uc = tri_uvs[tri_idx]
-    return w0 * ua + w1 * ub + w2 * uc
-
-
 # ---------------------------------------------------------------------------
 # 会话缓存（静态几何 / 动态叠合数据）
 # ---------------------------------------------------------------------------
@@ -271,7 +288,7 @@ def _struct_key(scene, sess):
         sess.get("src_obj"), sess.get("src_uv"),
         sess.get("tgt_obj"), sess.get("tgt_uv"),
         sess.get("work_uv"),
-        sess.get("src_island"), sess.get("tgt_island"),
+        tuple(_target_island_list(sess)), sess.get("tgt_island"),
         tuple(round(float(x), 6) for x in sess.get("scale", [1, 1, 1])),
         tuple(round(float(x), 6) for x in sess.get("offset", [0, 0, 0])),
         tuple(round(float(v), 4) for row in bpy.data.objects[sess["src_obj"]].matrix_world for v in row)
@@ -296,13 +313,13 @@ def _build_static(scene, sess):
     arr_tgt = core.mesh_arrays(cm, tgt_uv)
     src_islands, src_f2i = core.uv_islands(fm, src_uv)
     tgt_islands, tgt_f2i = core.uv_islands(cm, tgt_uv)
-    si = int(sess.get("src_island", -1))
+    si_list = [i for i in _target_island_list(sess) if 0 <= i < len(src_islands)]
     ti = int(sess.get("tgt_island", -1))
-    if not (0 <= si < len(src_islands)):
-        si = -1
     if not (0 <= ti < len(tgt_islands)):
         ti = -1
-    src_faces = src_islands[si] if si >= 0 else []
+    src_faces = []
+    for i in si_list:
+        src_faces.extend(src_islands[i])
     tgt_faces = tgt_islands[ti] if ti >= 0 else []
 
     scale = np.array(sess.get("scale", [1.0, 1.0, 1.0]), dtype=float)
@@ -684,6 +701,341 @@ def _evaluate_solution(static, pos):
     )
 
 
+def _procrustes_rotation_2d(src_pts, dst_pts):
+    """2D 相似变换的纯旋转部分：最小化 ||R·p + t - q||"""
+    P = np.asarray(src_pts, dtype=float)
+    Q = np.asarray(dst_pts, dtype=float)
+    pc = P.mean(axis=0)
+    qc = Q.mean(axis=0)
+    P0 = P - pc
+    Q0 = Q - qc
+    A = float(np.sum(P0[:, 0] * Q0[:, 0] + P0[:, 1] * Q0[:, 1]))
+    B = float(np.sum(P0[:, 0] * Q0[:, 1] - P0[:, 1] * Q0[:, 0]))
+    r = math.hypot(A, B)
+    if r < 1e-12:
+        return np.eye(2), pc, qc
+    c = A / r
+    s = B / r
+    return np.array([[c, -s], [s, c]], dtype=float), pc, qc
+
+
+def _poly_centroid(pts):
+    pts = np.asarray(pts, dtype=float)
+    x = pts[:, 0]
+    y = pts[:, 1]
+    x2 = np.roll(x, -1)
+    y2 = np.roll(y, -1)
+    cross = x * y2 - x2 * y
+    a = float(cross.sum()) * 0.5
+    if abs(a) < 1e-14:
+        return pts.mean(axis=0)
+    cx = float(((x + x2) * cross).sum()) / (6.0 * a)
+    cy = float(((y + y2) * cross).sum()) / (6.0 * a)
+    return np.array([cx, cy], dtype=float)
+
+
+def _points_in_polygon(points, poly):
+    pts = np.asarray(points, dtype=float)
+    pg = np.asarray(poly, dtype=float)
+    if len(pts) == 0 or len(pg) < 3:
+        return np.zeros(len(pts), dtype=bool)
+    x = pts[:, 0][:, None]
+    y = pts[:, 1][:, None]
+    x1 = pg[:, 0][None, :]
+    y1 = pg[:, 1][None, :]
+    x2 = np.roll(pg[:, 0], -1)[None, :]
+    y2 = np.roll(pg[:, 1], -1)[None, :]
+    cond = (y1 > y) != (y2 > y)
+    denom = np.where(cond, (y2 - y1), 1.0)
+    xin = (x2 - x1) * (y - y1) / denom + x1
+    return np.logical_xor.reduce(cond & (x < xin), axis=1)
+
+
+def _points_in_island(points, outer, holes):
+    inside = _points_in_polygon(points, outer)
+    for hole in holes:
+        inside = inside & ~_points_in_polygon(points, hole)
+    return inside
+
+
+def _find_interior_point(outer, holes):
+    outer = np.asarray(outer, dtype=float)
+    holes = [np.asarray(h, dtype=float) for h in holes]
+
+    def inside(p):
+        return bool(_points_in_island(np.array([p], dtype=float), outer, holes)[0])
+
+    c = _poly_centroid(outer)
+    if inside(c):
+        return c
+    cand = outer.mean(axis=0)
+    if inside(cand):
+        return cand
+    n = len(outer)
+    for i in range(n):
+        tri = np.array([outer[i], outer[(i + 1) % n], outer[(i + 2) % n]], dtype=float)
+        p = tri.mean(axis=0)
+        if inside(p):
+            return p
+        for t in (0.25, 0.5, 0.75):
+            p2 = tri[0] * (1.0 - t) + tri[1] * t
+            if inside(p2):
+                return p2
+    return c
+
+
+def _island_uv_points(arr, faces):
+    ls, lt, uvs = arr["ls"], arr["lt"], arr["uvs"]
+    pts = []
+    for p in faces:
+        s0 = int(ls[p])
+        n0 = int(lt[p])
+        poly = np.asarray(uvs[s0:s0 + n0], dtype=float)
+        if len(poly) == 0:
+            continue
+        pts.extend(poly.tolist())
+        pts.append(poly.mean(axis=0).tolist())
+    if not pts:
+        return np.zeros((0, 2), dtype=float)
+    return np.array(pts, dtype=float)
+
+
+def _island_uv_centroid(arr, faces):
+    core = _core()
+    ls, lt, uvs = arr["ls"], arr["lt"], arr["uvs"]
+    total = 0.0
+    acc = np.zeros(2, dtype=float)
+    for p in faces:
+        s0 = int(ls[p])
+        n0 = int(lt[p])
+        poly = np.asarray(uvs[s0:s0 + n0], dtype=float)
+        if len(poly) < 3:
+            continue
+        a = abs(float(core.poly_area(poly)))
+        if a <= 1e-14:
+            continue
+        acc += a * _poly_centroid(poly)
+        total += a
+    if total <= 1e-14:
+        pts = _island_uv_points(arr, faces)
+        if len(pts):
+            return pts.mean(axis=0)
+        return np.zeros(2, dtype=float)
+    return acc / total
+
+
+def _fit_contains(P, c_src, outer, holes, sx, sy):
+    pts = np.column_stack((c_src[0] + P[:, 0] * sx, c_src[1] + P[:, 1] * sy))
+    return bool(np.all(_points_in_island(pts, outer, holes)))
+
+
+def _axis_bbox_limit(P, c_src, outer, axis):
+    """仅按源外接框估算该轴缩放的必要上限"""
+    lo = float(outer[:, axis].min())
+    hi = float(outer[:, axis].max())
+    p = P[:, axis]
+    lim = math.inf
+    pos = p > 1e-12
+    if np.any(pos):
+        lim = min(lim, float(((hi - c_src[axis]) / p[pos]).min()))
+    neg = p < -1e-12
+    if np.any(neg):
+        lim = min(lim, float(((lo - c_src[axis]) / p[neg]).min()))
+    return lim if (math.isfinite(lim) and lim > 0.0) else math.inf
+
+
+def _fit_max_axis(P, c_src, outer, holes, other_scale, axis, area_ratio, axis_limit):
+    """固定另一个轴的缩放，求当前轴可容纳的最大缩放（受面积与外接框上限约束）"""
+    hi = axis_limit if math.isfinite(axis_limit) else 1.0
+    if area_ratio > 0 and other_scale > 1e-12:
+        hi = min(hi, area_ratio / other_scale)
+    if hi <= 1e-12:
+        return 0.0
+
+    def fits(s):
+        if axis == 0:
+            return _fit_contains(P, c_src, outer, holes, s, other_scale)
+        return _fit_contains(P, c_src, outer, holes, other_scale, s)
+
+    if fits(hi):
+        return hi
+    lo = 0.0
+    for _ in range(20):
+        mid = 0.5 * (lo + hi)
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _fit_max_ray(P, c_src, outer, holes, k, area_ratio, x_lim, y_lim):
+    """沿 sx = k * sy 方向求最大可容纳缩放，返回 (sx, sy)"""
+    hi = y_lim if math.isfinite(y_lim) else 1.0
+    if math.isfinite(x_lim):
+        hi = min(hi, x_lim / max(k, 1e-12))
+    if area_ratio > 0 and k > 1e-12:
+        hi = min(hi, math.sqrt(area_ratio / k))
+    if hi <= 1e-12:
+        return 0.0, 0.0
+
+    def fits(t):
+        return _fit_contains(P, c_src, outer, holes, k * t, t)
+
+    if fits(hi):
+        return k * hi, hi
+    lo = 0.0
+    for _ in range(20):
+        mid = 0.5 * (lo + hi)
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid
+    return k * lo, lo
+
+
+def _solve_rigid_or_fit(static, anchors, fit_inside, work_name=None):
+    """不拉伸内部顶点的求解：
+    fit_inside=False：仅旋转+位移；
+    fit_inside=True：不旋转，仅平移并在 U/V 两个方向独立缩放以最大化利用源孤岛面积，
+    保证目标孤岛完整落在源孤岛内部。
+    返回 (loop_uvs, area_factor)，loop_uvs 为 loop_index -> (u, v)。"""
+    core = static["core"]
+    arr_src = static["arr_src"]
+    fm = static["fm"]
+    work_name = work_name or static.get("src_uv", "")
+    cur_uvs = arr_src["uvs"]
+    if work_name and work_name in fm.uv_layers:
+        raw = np.zeros(len(fm.loops) * 2, dtype=float)
+        fm.uv_layers[work_name].data.foreach_get("uv", raw)
+        cur_uvs = raw.reshape(-1, 2)
+    arr_cur = dict(arr_src)
+    arr_cur["uvs"] = cur_uvs
+    src_faces = static["src_faces"]
+    ls, lt, lv, uvs = arr_cur["ls"], arr_cur["lt"], arr_cur["lv"], arr_cur["uvs"]
+    vuv = core._vert_uv(arr_cur, src_faces)
+    src_pts = []
+    dst_pts = []
+    for key, uv in anchors.items():
+        v = int(key)
+        if v in vuv:
+            src_pts.append(np.asarray(vuv[v], dtype=float))
+            dst_pts.append(np.asarray(uv, dtype=float))
+    if src_pts:
+        R, pc, qc = _procrustes_rotation_2d(src_pts, dst_pts)
+    else:
+        R, pc, qc = np.eye(2), None, None
+
+    scale = 1.0
+    if fit_inside:
+        loop_pts = [np.asarray(p, dtype=float) for p in static["tgt_loop_pts"] if len(p) >= 3]
+        if not loop_pts:
+            return None, 1.0
+        loop_pts.sort(key=lambda p: -abs(float(core.loop_area(p))))
+        outer = loop_pts[0]
+        holes = loop_pts[1:]
+        c_src = _find_interior_point(outer, holes)
+        c_tgt = _island_uv_centroid(arr_cur, src_faces)
+        target_pts = _island_uv_points(arr_cur, src_faces)
+        if len(target_pts) == 0:
+            return None, 1.0
+        tgt_arr = static["arr_tgt"]
+        tgt_ls, tgt_lt = tgt_arr["ls"], tgt_arr["lt"]
+        area_src = 0.0
+        for p in static["tgt_faces"]:
+            s0 = int(tgt_ls[p])
+            n0 = int(tgt_lt[p])
+            area_src += abs(float(core.poly_area(tgt_arr["uvs"][s0:s0 + n0])))
+        area_tgt = 0.0
+        for p in src_faces:
+            s0 = int(ls[p])
+            n0 = int(lt[p])
+            area_tgt += abs(float(core.poly_area(uvs[s0:s0 + n0])))
+        area_ratio = (area_src / area_tgt) if (area_tgt > 1e-14 and area_src > 0) else 1.0
+        P = target_pts - c_tgt
+        p_ext = np.maximum(P.max(axis=0) - P.min(axis=0), 1e-9)
+        s_ext = np.maximum(outer.max(axis=0) - outer.min(axis=0), 1e-9)
+        bbox_k = float((s_ext[0] / p_ext[0]) / max(s_ext[1] / p_ext[1], 1e-12))
+        cands = [1.0]
+        for mult in (0.5, 0.75, 1.0, 1.33, 2.0):
+            cands.append(bbox_k * mult)
+        x_lim = _axis_bbox_limit(P, c_src, outer, 0)
+        y_lim = _axis_bbox_limit(P, c_src, outer, 1)
+        best_prod = -1.0
+        sx = sy = 0.0
+        for k in cands:
+            if not (1e-4 <= k <= 1e4):
+                continue
+            ax, ay = _fit_max_ray(P, c_src, outer, holes, k, area_ratio, x_lim, y_lim)
+            prod = ax * ay
+            if prod > best_prod:
+                best_prod = prod
+                sx, sy = ax, ay
+        # 在最佳方向上再做轴向坐标上升，进一步贴合轮廓提高面积利用率
+        for _ in range(2):
+            nsx = _fit_max_axis(P, c_src, outer, holes, sy, 0, area_ratio, x_lim)
+            if nsx > sx:
+                sx = nsx
+            nsy = _fit_max_axis(P, c_src, outer, holes, sx, 1, area_ratio, y_lim)
+            if nsy > sy:
+                sy = nsy
+        scale = float(sx * sy)
+
+        def xf(pts):
+            q = pts - c_tgt
+            return np.column_stack((c_src[0] + q[:, 0] * sx, c_src[1] + q[:, 1] * sy))
+    else:
+        t = np.zeros(2, dtype=float) if pc is None else (qc - R @ pc)
+
+        def xf(pts):
+            return pts @ R.T + t
+
+    loop_uvs = {}
+    for p in src_faces:
+        s0 = int(ls[p])
+        n0 = int(lt[p])
+        idx = list(range(s0, s0 + n0))
+        pts = np.asarray([uvs[i] for i in idx], dtype=float)
+        new_pts = xf(pts)
+        for li, uv in zip(idx, new_pts):
+            loop_uvs[li] = (float(uv[0]), float(uv[1]))
+    return loop_uvs, float(scale)
+
+
+def _rigid_stats(static, area_factor):
+    n = len(static["src_faces"])
+    ratio = float(area_factor)
+    return dict(
+        flips=0,
+        faces=int(n),
+        med=ratio,
+        p10=ratio,
+        p90=ratio,
+        spread=1.0,
+        min_ratio=ratio,
+        flipped_faces=[],
+    )
+
+
+def _write_work_uv_loops(static, sess, loop_uvs):
+    """按 loop 写入目标活动 UV 层（保持孤岛内部顶点形状不变）"""
+    fm = static["fm"]
+    work_name = sess.get("work_uv", "")
+    if work_name not in fm.uv_layers:
+        return False
+    uvl = fm.uv_layers[work_name]
+    data = np.zeros(len(fm.loops) * 2, dtype=np.float32)
+    uvl.data.foreach_get("uv", data)
+    data = data.reshape(-1, 2)
+    for li, uv in loop_uvs.items():
+        data[int(li)] = (float(uv[0]), float(uv[1]))
+    uvl.data.foreach_set("uv", data.reshape(-1))
+    fm.update()
+    with suppress(Exception):
+        fm.uv_layers.active = uvl
+    return True
+
+
 def _write_work_uv(static, sess, pos):
     """把求解结果直接写入目标物体的活动 UV 层（内部 src_* 角色；只写目标主岛的面）"""
     fm = static["fm"]
@@ -919,31 +1271,15 @@ def _draw_3d_overlay_view():
     space = getattr(context, "space_data", None)
     if space is not None and getattr(space, "type", "") != 'VIEW_3D':
         return
+    sess = _load_session(scene)
+    if sess is None or not sess.get("workview_active"):
+        return
+    area = _draw_area(context)
+    side = _work_side_for_area(area)
+    if side is None:
+        return
     try:
-        sess = _load_session(scene)
-        if sess is None or not sess.get("workview_active"):
-            return
-        area = _draw_area(context)
-        side = _work_side_for_area(area)
-        if side is not None:
-            _draw_work_highlight(scene, side)
-            return
-        if not getattr(scene, "xqfa_uv_align_show_overlay", False):
-            return
-        sess, static, _dyn = _ensure_draw_cache(scene)
-        if static is None or not static.get("tgt_edge_coords"):
-            return
-        shader = _get_shader()
-        key = _STATIC_CACHE["key"]
-        if _GPU_CACHE["batch_key"] != key or _GPU_CACHE["batch"] is None:
-            _GPU_CACHE["batch"] = batch_for_shader(
-                shader, 'LINES', {"pos": static["tgt_edge_coords"]})
-            _GPU_CACHE["batch_key"] = key
-        gpu.state.blend_set('ALPHA')
-        gpu.state.depth_test_set('NONE')
-        shader.bind()
-        shader.uniform_float("color", (0.0, 0.85, 1.0, 0.5))
-        _GPU_CACHE["batch"].draw(shader)
+        _draw_work_highlight(scene, side)
     except Exception:
         _log_draw_error("3d_view")
     finally:
@@ -963,28 +1299,19 @@ def _draw_3d_overlay_pixel():
         return
     if getattr(space, "type", "") != 'VIEW_3D' or getattr(space, "region_3d", None) is None:
         return
+    sess = _load_session(scene)
+    workview = bool(sess is not None and sess.get("workview_active"))
+    if not workview and not _PICK_STATE["active"] and not (_HUD["active"] and _HUD["lines"]):
+        return
     try:
-        sess = _load_session(scene)
-        workview = bool(sess is not None and sess.get("workview_active"))
         area = _draw_area(context)
-        side = _work_side_for_area(area)
-        if not workview:
-            side = None
+        side = _work_side_for_area(area) if workview else None
         shader = _get_shader()
         circles = []
         circle_idx = []
         lines = []
 
-        if side is None and workview and getattr(scene, "xqfa_uv_align_show_overlay", False):
-            sess, static, dyn = _ensure_draw_cache(scene)
-            if static is not None and dyn is not None:
-                for pt in dyn["markers_world"]:
-                    pos = view3d_utils.location_3d_to_region_2d(
-                        region, space.region_3d, Vector(pt))
-                    if pos is not None:
-                        _append_circle(circles, circle_idx, pos.x, pos.y, 4.0, 12)
-
-        # 拾取/配对过程中的动态标记
+        # 配对过程中的动态标记
         if side is None and _PICK_STATE["active"]:
             src_world = _PICK_STATE.get("src_world")
             hover_world = _PICK_STATE.get("hover_world")
@@ -1030,6 +1357,7 @@ def _draw_3d_overlay_pixel():
 
         if side is not None:
             _draw_work_hud(context, area, side, region, space, shader)
+            _draw_uv_panel(scene, sess, side, area, region, shader)
     except Exception:
         _log_draw_error("3d_pixel")
     finally:
@@ -1100,9 +1428,6 @@ def _uv_panel_island_geo(entry, isl):
     res = (tris, boundary)
     cache[isl] = res
     return res
-
-
-_FILTER_MODES = (('ALL', "全部"), ('UNPROCESSED', "未处理"), ('PROCESSED', "已处理"))
 
 
 def _uv_filter_mode(scene):
@@ -1241,32 +1566,6 @@ def _cleanup_filter_masks_all():
             _apply_filter_mask(obj, None)
 
 
-def _uv_filter_area_at(win, mx, my):
-    """鼠标若位于底部 UV 观察区画布上，返回 (area, window_region)"""
-    if win is None:
-        return None, None
-    ptrs = (_WORKVIEW.get("uv_src_ptr"), _WORKVIEW.get("uv_tgt_ptr"))
-    for a in win.screen.areas:
-        if a.type != 'IMAGE_EDITOR' or a.as_pointer() not in ptrs:
-            continue
-        if not (a.x <= mx < a.x + a.width and a.y <= my < a.y + a.height):
-            continue
-        for r in a.regions:
-            if r.type == 'WINDOW' and r.x <= mx < r.x + r.width and r.y <= my < r.y + r.height:
-                return a, r
-    return None, None
-
-
-def _uv_filter_rect_at(area, region, mx, my):
-    rects = _TOOL.get("filter_rects", {}).get(area.as_pointer()) or {}
-    lx = mx - region.x
-    ly = my - region.y
-    for mode, (x0, y0, x1, y1) in rects.items():
-        if x0 <= lx <= x1 and y0 <= ly <= y1:
-            return mode
-    return None
-
-
 def _uv_panel_island_wire_edges(entry, isl):
     """缓存单个孤岛的 UV 去重边"""
     cache = entry.setdefault("uv_island_wire", {})
@@ -1339,92 +1638,70 @@ def _uv_panel_batches(entry, shader, vp_key, p0x, p0y, ax, ay, visible=None):
     return cache["wire"], island_batches
 
 
-def _draw_uv_overlay():
-    """工作视图下方两个 UV 观察区：无图片背景，自绘各自活动 UV 布局与所选孤岛高亮"""
-    context = bpy.context
-    scene = getattr(context, "scene", None)
-    region = getattr(context, "region", None)
-    space = getattr(context, "space_data", None)
-    if scene is None or region is None or space is None:
-        return
-    if getattr(space, "type", "") != 'IMAGE_EDITOR':
-        return
-    sess = _load_session(scene)
-    if sess is None or not sess.get("workview_active"):
-        return
-    area = _draw_area(context)
-    if area is None:
-        return
-    ptr = area.as_pointer()
-    if ptr == _WORKVIEW.get("uv_src_ptr"):
-        side = 'src'
-    elif ptr == _WORKVIEW.get("uv_tgt_ptr"):
-        side = 'tgt'
-    else:
-        return
+def _draw_uv_panel(scene, sess, side, area, region, shader):
+    """在工作 3D 视口正下方 1/3 绘制该侧 UV 布局与选中/悬停高亮"""
     try:
-        # 固定按区域大小居中适配 0..1 方形画布（不依赖 Image Editor 自身 view2d 缩放状态）
         reg_w = float(getattr(region, "width", 0.0))
         reg_h = float(getattr(region, "height", 0.0))
         if reg_w < 8.0 or reg_h < 8.0:
             return
-        sq = max(10.0, min(reg_w, reg_h) - 16.0)
+        panel_h = reg_h / 3.0
+        pad = 6.0
+        sq = max(10.0, min(reg_w - pad * 2.0, panel_h - pad * 2.0))
         p0x = (reg_w - sq) * 0.5
-        p0y = (reg_h - sq) * 0.5
+        p0y = (panel_h - sq) * 0.5
         ax = sq
         ay = sq
         if side == 'src':
             obj = bpy.data.objects.get(sess.get("tgt_obj", ""))
             uv = sess.get("tgt_uv")
-            sel = int(sess.get("tgt_island", -1))
+            sel_list = [int(sess.get("tgt_island", -1))]
             fill = (1.0, 0.52, 0.10, 0.22)
             edge = (1.0, 0.68, 0.18, 1.0)
             hover_col = (1.0, 0.74, 0.30, 0.55)
             accent = (1.0, 0.66, 0.20, 1.0)
-            title = "① 源模型 UV（参考）· %s" % (obj.name if obj is not None else "")
-            if sel >= 0:
-                sub = "已选源孤岛 #%03d · %d 面" % (sel, int(sess.get("tgt_faces", 0)))
-            else:
-                sub = "尚未选择源孤岛"
         else:
             obj = bpy.data.objects.get(sess.get("src_obj", ""))
             uv = sess.get("src_uv")
-            sel = int(sess.get("src_island", -1))
+            sel_list = _target_island_list(sess)
             fill = (0.05, 0.72, 1.0, 0.20)
             edge = (0.25, 0.86, 1.0, 1.0)
             hover_col = (0.36, 0.86, 1.0, 0.55)
             accent = (0.25, 0.86, 1.0, 1.0)
-            title = "② 目标模型 UV（直接修改）· %s" % (obj.name if obj is not None else "")
-            if sel >= 0:
-                sub = "已选目标孤岛 #%03d · %d 面" % (sel, int(sess.get("src_faces", 0)))
-            else:
-                sub = "尚未选择目标孤岛"
         entry = _get_side_mesh(obj, uv)
         if entry is None:
             return
         mode = _uv_filter_mode(scene)
         visible = _visible_islands(entry, side, sess, mode)
-        shader = _get_shader()
         vp_key = (round(p0x, 2), round(p0y, 2), round(ax, 2), round(ay, 2))
-        if not (0 <= sel < len(entry["islands"])):
-            sel = -1
+        sel_list = [i for i in sel_list if 0 <= i < len(entry["islands"])]
         hover = -1
         if _tool_running():
             h = int(_TOOL["hover"].get(side, -1))
             if 0 <= h < len(entry["islands"]):
                 hover = h
+        # 过滤模式下仅隐藏被过滤掉的孤岛，选中/悬停高亮仍保留
+        if visible is not None:
+            sel_list = [i for i in sel_list if i in visible]
+            if hover >= 0 and hover not in visible:
+                hover = -1
         wire_batch, island_batches = _uv_panel_batches(
             entry, shader, vp_key, p0x, p0y, ax, ay, visible)
         gpu.state.blend_set('ALPHA')
         try:
             with suppress(Exception):
                 gpu.state.line_width_set(1.0)
+            _fill_rect(shader, 0.0, 0.0, reg_w, panel_h, (0.035, 0.042, 0.055, 0.90))
+            top_line = [(0.0, panel_h, 0.0), (reg_w, panel_h, 0.0)]
+            tlb = batch_for_shader(shader, 'LINES', {"pos": top_line})
+            shader.bind()
+            shader.uniform_float("color", (accent[0], accent[1], accent[2], 0.75))
+            tlb.draw(shader)
             if wire_batch is not None:
                 shader.bind()
                 shader.uniform_float("color", (0.56, 0.62, 0.70, 0.55))
                 wire_batch.draw(shader)
-            # 过滤模式下只做纯隐藏/显示，不再叠加选择/悬停高亮
-            if mode == 'ALL' and hover >= 0 and hover != sel:
+            if hover >= 0 and hover not in sel_list:
                 _tb, eb = island_batches(hover)
                 if eb is not None:
                     with suppress(Exception):
@@ -1432,7 +1709,7 @@ def _draw_uv_overlay():
                     shader.bind()
                     shader.uniform_float("color", hover_col)
                     eb.draw(shader)
-            if mode == 'ALL' and sel >= 0:
+            for sel in sel_list:
                 tb, eb = island_batches(sel)
                 if tb is not None:
                     shader.bind()
@@ -1444,7 +1721,6 @@ def _draw_uv_overlay():
                     shader.bind()
                     shader.uniform_float("color", edge)
                     eb.draw(shader)
-            # UV 0..1 边界框
             border = [(p0x, p0y, 0.0), (p0x + ax, p0y, 0.0),
                       (p0x + ax, p0y + ay, 0.0), (p0x, p0y + ay, 0.0),
                       (p0x, p0y, 0.0)]
@@ -1454,66 +1730,6 @@ def _draw_uv_overlay():
             shader.bind()
             shader.uniform_float("color", (0.36, 0.42, 0.50, 0.65))
             bb.draw(shader)
-
-            font = _hud_font()
-            if font:
-                lines = [(title, 13, accent), (sub, 11, (0.80, 0.85, 0.90, 1.0))]
-                if bool(sess.get("solved")):
-                    lines.append(("已写入目标 UV（原位更新）", 11, (0.55, 1.0, 0.65, 1.0)))
-                x0 = 12.0
-                y_top = float(region.height) - 10.0
-                maxw = 0.0
-                box_h = 6.0
-                for txt, size, _col in lines:
-                    blf.size(font, size)
-                    dim = blf.dimensions(font, txt)
-                    maxw = max(maxw, float(dim[0]))
-                    box_h += size + 4.0
-                box_w = maxw + 22.0
-                _fill_rect(shader, x0, y_top - box_h, box_w, box_h, (0.045, 0.055, 0.07, 0.72))
-                _fill_rect(shader, x0, y_top - box_h, 3.0, box_h, accent)
-                y = y_top - 5.0
-                for txt, size, col in lines:
-                    blf.size(font, size)
-                    blf.color(font, *col)
-                    blf.position(font, x0 + 10.0, y - size, 0)
-                    blf.draw(font, txt)
-                    y -= size + 4.0
-
-                # 顶部右侧：孤岛显示过滤按钮（全部 / 未处理 / 已处理）
-                bw, bh, gap = 62.0, 22.0, 4.0
-                total_w = len(_FILTER_MODES) * bw + (len(_FILTER_MODES) - 1) * gap
-                bx = reg_w - total_w - 10.0
-                by = reg_h - bh - 10.0
-                if bx < box_w + 24.0:
-                    # 面板过窄、与左上信息框冲突时移到信息框下方
-                    bx = 12.0
-                    by = y_top - box_h - 8.0 - bh
-                bx = max(8.0, bx)
-                rects = {}
-                blf.size(font, 11)
-                for i, (fmode, flabel) in enumerate(_FILTER_MODES):
-                    fx = bx + i * (bw + gap)
-                    rects[fmode] = (fx, by, fx + bw, by + bh)
-                    active = (fmode == mode)
-                    hovered = (_TOOL.get("filter_hover") == (area.as_pointer(), fmode))
-                    if active:
-                        bg = (0.16, 0.60, 0.30, 0.96)
-                    elif hovered:
-                        bg = (0.20, 0.24, 0.30, 0.94)
-                    else:
-                        bg = (0.09, 0.11, 0.15, 0.84)
-                    _fill_rect(shader, fx, by, bw, bh, bg)
-                    _fill_rect(shader, fx, by, bw, 2.0,
-                               accent if active else (0.34, 0.40, 0.48, 0.90))
-                    dim = blf.dimensions(font, flabel)
-                    if active:
-                        blf.color(font, 0.96, 1.0, 0.97, 1.0)
-                    else:
-                        blf.color(font, 0.82, 0.86, 0.90, 0.95)
-                    blf.position(font, fx + (bw - float(dim[0])) * 0.5, by + 5.0, 0)
-                    blf.draw(font, flabel)
-                _TOOL.setdefault("filter_rects", {})[area.as_pointer()] = rects
         finally:
             with suppress(Exception):
                 gpu.state.line_width_set(1.0)
@@ -1535,18 +1751,19 @@ def _session_ready(context, need_pair=True):
     if sess is None:
         return None, None, "请先执行 ① 初始化叠合"
     if need_pair:
-        si = int(sess.get("src_island", -1))
+        si_list = _target_island_list(sess)
         ti = int(sess.get("tgt_island", -1))
-        if si < 0 or ti < 0:
+        if not si_list or ti < 0:
             return None, None, "请先在左侧点选源 UV 孤岛、右侧点选目标 UV 孤岛"
     static = _get_static(scene, sess)
     if static is None:
         return None, None, "无法读取源/目标物体或 UV 层，请重新初始化"
     if need_pair:
-        if not (0 <= int(sess.get("src_island", -1)) < len(static["src_islands"])):
-            return None, None, "源孤岛无效，请在左侧重新点选"
-        if not (0 <= int(sess.get("tgt_island", -1)) < len(static["tgt_islands"])):
+        si_list = _target_island_list(sess)
+        if not si_list or not all(0 <= i < len(static["src_islands"]) for i in si_list):
             return None, None, "目标孤岛无效，请在右侧重新点选"
+        if not (0 <= int(sess.get("tgt_island", -1)) < len(static["tgt_islands"])):
+            return None, None, "源孤岛无效，请在左侧重新点选"
     return sess, static, None
 
 
@@ -1580,11 +1797,6 @@ _TOOL = {
     "running": False,
     "stop": False,
     "hover": {"src": -1, "tgt": -1},
-    "button_rects": {},
-    "button_hover": None,
-    "filter_rects": {},
-    "filter_hover": None,
-    "flash": ("", 0.0),
 }
 _HUD_FONT = {"loaded": False, "id": 0}
 
@@ -1620,6 +1832,14 @@ def _clear_session_caches():
     _REV_CACHE["rev"] = None
     _GPU_CACHE["batch_key"] = None
     _GPU_CACHE["batch"] = None
+
+
+def _on_undo_redo(*_args):
+    """撤销/重做后 Mesh 的 UV 数据与会话状态已变化，清理绘制缓存并重绘"""
+    _clear_session_caches()
+    _SIDE_CACHE.clear()
+    _TOOL["hover"] = {"src": -1, "tgt": -1}
+    _redraw_all()
 
 
 def _invalidate_solution(sess, clear_anchors=False):
@@ -1751,6 +1971,8 @@ def _world_ray(space, region, mx, my):
 def _island_at_mouse(scene, space, region, side, mx, my):
     sess = _load_session(scene)
     if sess is None:
+        return -1, None
+    if region is not None and (my - region.y) < float(region.height) / 3.0:
         return -1, None
     # 左视图 = 源模型（参考 UV，存于内部 tgt_* 字段）；右视图 = 目标模型（被修改，存于内部 src_* 字段）
     if side == 'src':
@@ -2087,6 +2309,12 @@ def _start_tool(win):
         return True
     if win is None:
         return False
+    scene = getattr(win, "scene", None)
+    if scene is None:
+        return False
+    sess = _load_session(scene)
+    if sess is None or not sess.get("workview_active"):
+        return False
     area, reg = _view_window_region(win)
     try:
         with _override_win(win, area, reg):
@@ -2333,19 +2561,12 @@ def _main_x_bounds(win):
     return min(a.x for a in views), max(a.x + a.width for a in views)
 
 
-def _work_quadrants(win):
-    """识别 2x2 工作视图四象限：左上/右上 3D 与左下/右下 UV"""
-    bounds = _main_x_bounds(win)
-    if bounds is None:
+def _work_columns(win):
+    """识别左右两列工作 3D 视图（UV 由插件绘制在各自 3D 视口正下方 1/3）"""
+    views = sorted(_visible_main_views(win), key=lambda a: a.x)
+    if len(views) < 2:
         return None
-    cands = _main_area_candidates(win, bounds[0], bounds[1], include_views=True)
-    if len(cands) < 4:
-        return None
-    cands.sort(key=lambda a: (a.y + a.height / 2.0, a.x))
-    bottom = sorted(cands[:2], key=lambda a: a.x)
-    top = sorted(cands[-2:], key=lambda a: a.x)
-    return {"left3d": top[0], "right3d": top[-1],
-            "uv_left": bottom[0], "uv_right": bottom[-1]}
+    return {"left3d": views[0], "right3d": views[-1]}
 
 
 def _join_area_into(win, src, tgt):
@@ -2402,19 +2623,16 @@ def _capture_workview_layout(win):
     return {"col_factor": col_factor, "h_factor": h_factor}
 
 
-def _apply_workview_quadrants(win, quad, sess):
-    """四象限就位后：配置空间/UV/局部视图/缓存，并延迟启动工具"""
+def _apply_workview_columns(win, cols, sess):
+    """左右两列就位后：配置空间/局部视图/缓存，并延迟启动工具"""
     global _LAYOUT_BUILDING
-    left, right = quad["left3d"], quad["right3d"]
-    uv_left, uv_right = quad["uv_left"], quad["uv_right"]
+    left, right = cols["left3d"], cols["right3d"]
     _WORKVIEW["left_ptr"] = left.as_pointer()
     _WORKVIEW["right_ptr"] = right.as_pointer()
-    _WORKVIEW["uv_src_ptr"] = uv_left.as_pointer()
-    _WORKVIEW["uv_tgt_ptr"] = uv_right.as_pointer()
+    _WORKVIEW["uv_src_ptr"] = None
+    _WORKVIEW["uv_tgt_ptr"] = None
     _setup_work_space(left, 'src')
     _setup_work_space(right, 'tgt')
-    _configure_uv_work_area(uv_left)
-    _configure_uv_work_area(uv_right)
     with suppress(Exception):
         win.scene.active_xbone_subpanels[SUBPANEL_INDEX['UVMap']] = True
     src = bpy.data.objects.get(sess.get("src_obj", ""))
@@ -2433,7 +2651,7 @@ def _apply_workview_quadrants(win, quad, sess):
 
 
 def _enter_layout_phase(win_ptr, phase, attempt=0):
-    """分步重建「左右两列各自上下拆分」的工作视图拓扑。"""
+    """分步重建「左右两列」工作视图拓扑（UV 绘制在各自 3D 视口下方 1/3）。"""
     global _LAYOUT_BUILDING
     win = _find_window(win_ptr)
     layout = _UVWORK_LAYOUT
@@ -2451,13 +2669,13 @@ def _enter_layout_phase(win_ptr, phase, attempt=0):
             return None
         if phase == 0:
             views = _visible_main_views(win)
-            quad = _work_quadrants(win) if len(views) >= 2 else None
-            if quad is not None:
+            cols = _work_columns(win) if len(views) >= 2 else None
+            if cols is not None:
                 sess = _load_session(win.scene)
                 if sess is not None:
                     sess["workview_active"] = True
                     _save_session(win.scene, sess)
-                    _apply_workview_quadrants(win, quad, sess)
+                    _apply_workview_columns(win, cols, sess)
                 return None
             bottom = _find_bottom_areas(win, views)
             if len(bottom) >= 2:
@@ -2487,28 +2705,9 @@ def _enter_layout_phase(win_ptr, phase, attempt=0):
             _split_area(win, views[0], 'VERTICAL', layout["col_factor"])
             retry(3)
         elif phase == 3:
-            views = sorted(_visible_main_views(win), key=lambda a: a.x)
-            if len(views) < 2:
+            cols = _work_columns(win)
+            if cols is None:
                 retry(3, attempt + 1)
-                return None
-            _split_area(win, views[0], 'HORIZONTAL', layout["h_factor"])
-            retry(4)
-        elif phase == 4:
-            views = sorted(_visible_main_views(win), key=lambda a: a.x)
-            if len(views) < 3:
-                retry(4, attempt + 1)
-                return None
-            tall = max(views, key=lambda a: a.height)
-            _split_area(win, tall, 'HORIZONTAL', layout["h_factor"])
-            retry(5)
-        elif phase == 5:
-            views = _visible_main_views(win)
-            if len(views) < 4:
-                retry(5, attempt + 1)
-                return None
-            quad = _work_quadrants(win)
-            if quad is None:
-                retry(5, attempt + 1)
                 return None
             sess = _load_session(win.scene)
             if sess is None:
@@ -2516,7 +2715,7 @@ def _enter_layout_phase(win_ptr, phase, attempt=0):
                 return None
             sess["workview_active"] = True
             _save_session(win.scene, sess)
-            _apply_workview_quadrants(win, quad, sess)
+            _apply_workview_columns(win, cols, sess)
     except Exception:
         traceback.print_exc()
         _LAYOUT_BUILDING = False
@@ -2524,7 +2723,7 @@ def _enter_layout_phase(win_ptr, phase, attempt=0):
 
 
 def _enter_work_view(context, sess):
-    """把工作区重建为「左右两列，每列上下拆分」：上左/上右 3D，下左/下右 无图 UV 观察区"""
+    """把工作区重建为「左右两列」：左源 3D、右目标 3D，各自下方 1/3 自绘 UV"""
     win = _get_window(context)
     scene = getattr(context, "scene", None) or (win.scene if win is not None else None)
     if win is None or scene is None:
@@ -2548,12 +2747,12 @@ def _enter_work_view(context, sess):
         return False, "当前窗口没有 3D 视图，请切换到含 3D 视图的工作区"
     if not sess.get("ui_snapshot"):
         sess["ui_snapshot"] = _snapshot_workview_ui(win)
-    quad = _work_quadrants(win) if len(views) >= 2 else None
-    if quad is not None:
-        # 已是四工作区拓扑，直接复用
+    cols = _work_columns(win) if len(views) >= 2 else None
+    if cols is not None:
+        # 已是左右工作视图拓扑，直接复用
         sess["workview_active"] = True
         _save_session(scene, sess)
-        _apply_workview_quadrants(win, quad, sess)
+        _apply_workview_columns(win, cols, sess)
         return True, ""
     if _UVWORK_LAYOUT is None:
         layout = _capture_workview_layout(win)
@@ -2590,7 +2789,7 @@ def _draw_work_highlight(scene, side):
         # 左视图：源模型（参考 UV，内部 tgt_* 字段）
         obj = bpy.data.objects.get(sess.get("tgt_obj", ""))
         uv = sess.get("tgt_uv")
-        sel = int(sess.get("tgt_island", -1))
+        sel_list = [int(sess.get("tgt_island", -1))]
         fill = (1.0, 0.52, 0.10, 0.30)
         edge = (1.0, 0.66, 0.16, 1.0)
         hfill = (1.0, 0.64, 0.22, 0.15)
@@ -2599,7 +2798,7 @@ def _draw_work_highlight(scene, side):
         # 右视图：目标模型（活动物体，其活动 UV 将被直接修改，内部 src_* 字段）
         obj = bpy.data.objects.get(sess.get("src_obj", ""))
         uv = sess.get("src_uv")
-        sel = int(sess.get("src_island", -1))
+        sel_list = _target_island_list(sess)
         fill = (0.05, 0.72, 1.0, 0.28)
         edge = (0.20, 0.86, 1.0, 1.0)
         hfill = (0.25, 0.82, 1.0, 0.15)
@@ -2607,14 +2806,13 @@ def _draw_work_highlight(scene, side):
     entry = _get_side_mesh(obj, uv)
     if entry is None:
         return
-    sel = sel if 0 <= sel < len(entry["islands"]) else -1
+    sel_list = [i for i in sel_list if 0 <= i < len(entry["islands"])]
+    sel_list = [i for i in sel_list if _island_visible(side, sess, scene, i)]
     hover = -1
     if _tool_running():
         hover = int(_TOOL["hover"].get(side, -1))
         if not (0 <= hover < len(entry["islands"])):
             hover = -1
-    if not _island_visible(side, sess, scene, sel):
-        sel = -1
     if not _island_visible(side, sess, scene, hover):
         hover = -1
     shader = _get_shader()
@@ -2623,7 +2821,7 @@ def _draw_work_highlight(scene, side):
     try:
         with suppress(Exception):
             gpu.state.line_width_set(2.0)
-        if hover >= 0 and hover != sel:
+        if hover >= 0 and hover not in sel_list:
             tb, eb = _highlight_batches(entry, hover, shader)
             if tb is not None:
                 shader.bind()
@@ -2633,7 +2831,7 @@ def _draw_work_highlight(scene, side):
                 shader.bind()
                 shader.uniform_float("color", hedge)
                 eb.draw(shader)
-        if sel >= 0:
+        for sel in sel_list:
             tb, eb = _highlight_batches(entry, sel, shader)
             if tb is not None:
                 shader.bind()
@@ -2661,50 +2859,15 @@ def _draw_work_hud(context, area, side, region, space, shader):
     if sess is None:
         return
     font = _hud_font()
-    tool_on = _tool_running()
-    solved = bool(sess.get("solved"))
-    si = int(sess.get("src_island", -1))
-    ti = int(sess.get("tgt_island", -1))
     is_src = (side == 'src')
     accent = (1.0, 0.66, 0.20, 1.0) if is_src else (0.25, 0.86, 1.0, 1.0)
-    soft = (0.82, 0.86, 0.90, 1.0)
-    lines = []
-    if is_src:
-        lines.append(("① 源模型（参考 UV）· %s" % sess.get("tgt_obj", ""), 16, accent))
-        lines.append(("左键点面 = 选中该面所在的源 UV 孤岛（与点线面选择无关）", 12, soft))
-        if ti >= 0:
-            lines.append(("已选源孤岛 #%03d · %d 面" % (ti, int(sess.get("tgt_faces", 0))), 14, accent))
-        else:
-            lines.append(("尚未选择源孤岛：在左侧点击源模型表面", 14, (0.98, 0.78, 0.52, 1.0)))
-    else:
-        lines.append(("② 目标模型（直接改其活动 UV）· %s" % sess.get("src_obj", ""), 16, accent))
-        lines.append(("左键点面 = 选中该面所在的目标 UV 孤岛（与点线面选择无关）", 12, soft))
-        if si >= 0:
-            lines.append(("已选目标孤岛 #%03d · %d 面" % (si, int(sess.get("src_faces", 0))), 14, accent))
-        else:
-            lines.append(("尚未选择目标孤岛：在右侧点击目标模型表面", 14, (0.62, 0.90, 1.0, 1.0)))
-    if solved:
-        st = sess.get("stats") or {}
-        lines.append(("已写入目标 UV：翻面 %d/%d · 面积比中位 %.2f · p90/p10 %.2f" % (
-            int(st.get("flips", 0)), int(st.get("faces", 0)),
-            float(st.get("med", 1.0)), float(st.get("spread", 1.0))), 13, (0.55, 1.0, 0.65, 1.0)))
-    if not tool_on:
-        lines.append(("孤岛选择启动中…", 12, (1.0, 0.82, 0.42, 1.0)))
-    flash_text, flash_until = _TOOL.get("flash", ("", 0.0))
-    if flash_text and time.time() < flash_until:
-        lines.append((flash_text, 12, (1.0, 0.95, 0.55, 1.0)))
-
-    # 顶部左侧信息框
+    name = sess.get("tgt_obj", "") if is_src else sess.get("src_obj", "")
+    title = "源模型" if is_src else "目标模型"
     pad = 9.0
-    gap = 5.0
-    text_w = 0.0
-    box_h = pad * 2.0 - gap
-    for text, size, _c in lines:
-        blf.size(font, size)
-        dim = blf.dimensions(font, text)
-        text_w = max(text_w, float(dim[0]))
-        box_h += size + gap
-    box_w = text_w + pad * 2.0 + 6.0
+    blf.size(font, 16)
+    dim = blf.dimensions(font, title)
+    box_w = float(dim[0]) + pad * 2.0 + 6.0
+    box_h = 16.0 + pad * 2.0
     left_inset = 0.0
     top_inset = 0.0
     try:
@@ -2723,44 +2886,10 @@ def _draw_work_hud(context, area, side, region, space, shader):
     y_top = float(region.height) - top_inset - 10.0
     _fill_rect(shader, x0, y_top - box_h, box_w, box_h, (0.045, 0.055, 0.07, 0.74))
     _fill_rect(shader, x0, y_top - box_h, 3.0, box_h, accent)
-    y = y_top - pad
-    for text, size, col in lines:
-        blf.size(font, size)
-        blf.color(font, col[0], col[1], col[2], col[3])
-        blf.position(font, x0 + pad + 5.0, y - size, 0)
-        blf.draw(font, text)
-        y -= size + gap
-
-    # 底部中央：求解按钮 / 提示
-    cx = float(region.width) * 0.5
-    if si >= 0 and ti >= 0 and tool_on:
-        bw = 252.0
-        bh = 42.0
-        bx = cx - bw * 0.5
-        by = 26.0
-        hovered = (_TOOL.get("button_hover") == area.as_pointer())
-        bg = (0.16, 0.60, 0.30, 0.96) if not hovered else (0.21, 0.76, 0.38, 0.98)
-        _fill_rect(shader, bx, by, bw, bh, bg)
-        _fill_rect(shader, bx, by, bw, 2.0, (0.55, 1.0, 0.68, 0.95))
-        _fill_rect(shader, bx, by + bh - 2.0, bw, 2.0, (0.05, 0.25, 0.10, 0.9))
-        label = "求解并写入目标 UV" if not solved else "重新求解并写入目标 UV"
-        blf.size(font, 16)
-        dim = blf.dimensions(font, label)
-        blf.color(font, 0.96, 1.0, 0.97, 1.0)
-        blf.position(font, cx - float(dim[0]) * 0.5, by + 13.0, 0)
-        blf.draw(font, label)
-        _TOOL["button_rects"][area.as_pointer()] = (bx, by, bx + bw, by + bh)
-    else:
-        _TOOL["button_rects"].pop(area.as_pointer(), None)
-        if not tool_on:
-            hint = "孤岛选择启动中…"
-        else:
-            hint = "请先在左侧点选源孤岛、右侧点选目标孤岛，然后求解"
-        blf.size(font, 13)
-        dim = blf.dimensions(font, hint)
-        blf.color(font, 0.80, 0.84, 0.88, 0.85)
-        blf.position(font, cx - float(dim[0]) * 0.5, 34.0, 0)
-        blf.draw(font, hint)
+    blf.size(font, 16)
+    blf.color(font, accent[0], accent[1], accent[2], accent[3])
+    blf.position(font, x0 + pad + 5.0, y_top - pad - 16.0, 0)
+    blf.draw(font, title)
 
 
 # ---------------------------------------------------------------------------
@@ -2836,7 +2965,7 @@ class XQFA_OT_UVAlignInit(bpy.types.Operator):
             src_obj=src.name, src_uv=src_uv,
             tgt_obj=tgt.name, tgt_uv=tgt_uv,
             work_uv=work_uv,
-            src_island=-1, tgt_island=-1,
+            src_island=-1, src_islands=[], tgt_island=-1,
             src_island_count=len(src_islands), tgt_island_count=len(tgt_islands),
             src_faces=0, tgt_faces=0,
             scale=[float(x) for x in scale],
@@ -2854,11 +2983,6 @@ class XQFA_OT_UVAlignInit(bpy.types.Operator):
         _clear_session_caches()
         _SIDE_CACHE.clear()
         _TOOL["hover"] = {"src": -1, "tgt": -1}
-        _TOOL["button_rects"] = {}
-        _TOOL["button_hover"] = None
-        _TOOL["filter_rects"] = {}
-        _TOOL["filter_hover"] = None
-        _TOOL["flash"] = ("", 0.0)
         _save_session(scene, sess)
         ok, msg = _enter_work_view(context, sess)
         if not ok:
@@ -2975,6 +3099,7 @@ class XQFA_OT_UVAlignPair(bpy.types.Operator):
         old = (int(sess.get("src_island", -1)), int(sess.get("tgt_island", -1)))
         new = (self.src_island, self.tgt_island)
         sess["src_island"], sess["tgt_island"] = new
+        sess["src_islands"] = [new[0]] if new[0] >= 0 else []
         sess["src_faces"] = len(self.static["src_islands"][new[0]])
         sess["tgt_faces"] = len(self.static["tgt_islands"][new[1]])
         sess["src_island_count"] = len(self.static["src_islands"])
@@ -3006,208 +3131,29 @@ class XQFA_OT_UVAlignPair(bpy.types.Operator):
 
 
 # ---------------------------------------------------------------------------
-# ③ 自动锚点
-# ---------------------------------------------------------------------------
-
-class XQFA_OT_UVAlignAutoAnchor(bpy.types.Operator):
-    bl_idname = "xqfa.uv_align_auto_anchor"
-    bl_label = "③ 自动锚点"
-    bl_description = "用 3D 投影 + 外环吸附 + 洞环匹配生成主脸的初始硬锚点"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        sess = _load_session(context.scene)
-        return sess is not None and int(sess.get("src_island", -1)) >= 0
-
-    def execute(self, context):
-        with _EditModeGuard(_get_window(context), context.scene):
-            sess, static, err = _session_ready(context, need_pair=True)
-            if err:
-                self.report({'WARNING'}, err)
-                return {'CANCELLED'}
-            anchors, info = _compute_auto_anchors(static, sess)
-            if anchors is None:
-                self.report({'WARNING'}, "[UV对齐] 自动锚点失败：%s" % info)
-                return {'CANCELLED'}
-            sess["auto_anchors"] = {str(v): [float(uv[0]), float(uv[1])]
-                                     for v, uv in sorted(anchors.items())}
-            sess["auto_info"] = info
-            _invalidate_solution(sess)
-            _save_session(context.scene, sess)
-        _redraw_all()
-        self.report({'INFO'}, "[UV对齐] 自动锚点 %d 个：%s" % (len(anchors), info))
-        return {'FINISHED'}
-
-
-# ---------------------------------------------------------------------------
-# ④ 3D 双点拾取（手工锚点，可连续拾取）
-# ---------------------------------------------------------------------------
-
-class XQFA_OT_UVAlignPick(bpy.types.Operator):
-    bl_idname = "xqfa.uv_align_pick"
-    bl_label = "④ 3D 双点拾取"
-    bl_description = ("在 3D 视图先点源主岛表面选择源顶点，再点目标叠合网格上的对应位置生成硬锚点；"
-                      "可连续拾取多组，右键/Esc 结束")
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        sess = _load_session(context.scene)
-        return sess is not None and int(sess.get("src_island", -1)) >= 0
-
-    def invoke(self, context, event):
-        with _EditModeGuard(_get_window(context), context.scene):
-            sess, static, err = _session_ready(context, need_pair=True)
-        if err:
-            self.report({'WARNING'}, err)
-            return {'CANCELLED'}
-        self.window = context.window
-        self.static = static
-        self.sess = sess
-        self.stage = 'SRC'
-        self.src_vertex = None
-        self.src_world = None
-        self.added = 0
-        _PICK_STATE.update(active=True, stage='SRC', src_world=None, hover_world=None)
-        _HUD.update(active=True, lines=[
-            "锚点拾取 1/2：左键点击【源】主岛表面选择源顶点（右键/Esc 结束）",
-            "已添加 0 个锚点",
-        ])
-        context.window_manager.modal_handler_add(self)
-        _redraw_all()
-        return {'RUNNING_MODAL'}
-
-    def _set_hud(self):
-        if self.stage == 'SRC':
-            line1 = "锚点拾取 1/2：左键点击【源】主岛表面选择源顶点（右键/Esc 结束）"
-        else:
-            line1 = "锚点拾取 2/2：左键点击【目标叠合网格】上的对应位置（源顶点 V%d）" % self.src_vertex
-        line2 = "已添加 %d 个锚点；完成后请点 ⑤ 求解预览" % self.added
-        _HUD["lines"] = [line1, line2]
-
-    def _pick_at(self, event):
-        ray = _ray_from_mouse(self.static, self.window, event.mouse_x, event.mouse_y)
-        if ray is None:
-            return None
-        return ray
-
-    def _hover(self, context, event):
-        ray = self._pick_at(event)
-        if ray is None:
-            _PICK_STATE["hover_world"] = None
-            return
-        origin, direction = ray
-        if self.stage == 'SRC':
-            bvh, _tf, tri_verts, _tu = _get_bvh(self.static, 'src_isl')
-            hit = _raycast(bvh, origin, direction)
-            if hit is None:
-                _PICK_STATE["hover_world"] = None
-                return
-            loc, idx = hit
-            v = _nearest_vertex(self.static, tri_verts[idx], loc)
-            world = self.static["src_obj"].matrix_world @ Vector(self.static["arr_src"]["verts"][v])
-            _PICK_STATE["hover_world"] = tuple(world)
-            self._set_hud()
-            _HUD["lines"][1] = "候选源顶点 V%d；" % v + _HUD["lines"][1]
-        else:
-            bvh, _tf, tri_verts, tri_uvs = _get_bvh(self.static, 'tgt_isl')
-            hit = _raycast(bvh, origin, direction)
-            if hit is None:
-                _PICK_STATE["hover_world"] = None
-                return
-            loc, idx = hit
-            uv = _target_uv_at(self.static, tri_verts, tri_uvs, idx, loc)
-            world = self.static["M_cw"] @ loc
-            _PICK_STATE["hover_world"] = tuple(world)
-            self._set_hud()
-            _HUD["lines"][1] = "目标 UV (%.3f, %.3f)；" % (float(uv[0]), float(uv[1])) + _HUD["lines"][1]
-        _redraw_all()
-
-    def _click(self, context, event):
-        ray = self._pick_at(event)
-        if ray is None:
-            return
-        origin, direction = ray
-        if self.stage == 'SRC':
-            bvh, _tf, tri_verts, _tu = _get_bvh(self.static, 'src_isl')
-            hit = _raycast(bvh, origin, direction)
-            if hit is None:
-                self.report({'WARNING'}, "未命中源主岛表面，请点击源网格的主岛")
-                return
-            loc, idx = hit
-            v = _nearest_vertex(self.static, tri_verts[idx], loc)
-            self.src_vertex = int(v)
-            self.src_world = tuple(self.static["src_obj"].matrix_world @
-                                   Vector(self.static["arr_src"]["verts"][v]))
-            self.stage = 'TGT'
-            _PICK_STATE["stage"] = 'TGT'
-            _PICK_STATE["src_world"] = self.src_world
-            _PICK_STATE["hover_world"] = None
-            self._set_hud()
-            _redraw_all()
-            return
-
-        bvh, _tf, tri_verts, tri_uvs = _get_bvh(self.static, 'tgt_isl')
-        hit = _raycast(bvh, origin, direction)
-        if hit is None:
-            self.report({'WARNING'}, "未命中目标主岛表面，请点击目标叠合网格的主岛区域")
-            return
-        loc, idx = hit
-        uv = _target_uv_at(self.static, tri_verts, tri_uvs, idx, loc)
-        key = str(int(self.src_vertex))
-        manual = self.sess.setdefault("manual_anchors", {})
-        order = self.sess.setdefault("manual_order", [])
-        if key not in manual:
-            order.append(key)
-        manual[key] = [float(uv[0]), float(uv[1])]
-        _invalidate_solution(self.sess)
-        _save_session(context.scene, self.sess)
-        self.added += 1
-        self.stage = 'SRC'
-        self.src_vertex = None
-        self.src_world = None
-        _PICK_STATE["stage"] = 'SRC'
-        _PICK_STATE["src_world"] = None
-        _PICK_STATE["hover_world"] = None
-        self._set_hud()
-        _HUD["lines"][1] = "已添加锚点到 V%s -> (%.3f, %.3f)；" % (
-            key, float(uv[0]), float(uv[1]))
-        _redraw_all()
-
-    def modal(self, context, event):
-        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
-            self._hover(context, event)
-            return {'RUNNING_MODAL'}
-        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
-            self._click(context, event)
-            return {'RUNNING_MODAL'}
-        if event.type in {'RIGHTMOUSE', 'ESC'} or (event.type in {'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS'):
-            added = self.added
-            _finish_modal(context)
-            if added > 0:
-                self.report({'INFO'}, "[UV对齐] 拾取结束，共添加 %d 个手工锚点；请点 ⑤ 求解预览" % added)
-            return {'FINISHED'}
-        return {'RUNNING_MODAL'}
-
-    def cancel(self, context):
-        _clear_interaction()
-
-
-# ---------------------------------------------------------------------------
-# ⑤ 求解预览
+# 求解
 # ---------------------------------------------------------------------------
 
 class XQFA_OT_UVAlignSolve(bpy.types.Operator):
     bl_idname = "xqfa.uv_align_solve"
     bl_label = "求解并写入目标 UV"
-    bl_description = "对当前选中的源/目标孤岛自动生成锚点，做 mean-value 谐波贴合与解翻面，直接写入目标物体的活动 UV 层并显示指标"
+    bl_description = "对当前选中的源/目标孤岛执行所选算法，直接写入目标物体的活动 UV 层"
     bl_options = {'REGISTER', 'UNDO'}
+
+    mode: bpy.props.EnumProperty(
+        name="求解算法",
+        items=(
+            ('HARMONIC', "谐波贴合", "自动锚点 + mean-value 谐波贴合，允许孤岛内部拉伸"),
+            ('RIGID', "刚体对齐", "不拉伸内部顶点，仅旋转与位移对齐源 UV 孤岛"),
+            ('FIT_INSIDE', "缩放适配", "不拉伸内部顶点，不旋转，仅平移与缩放至源 UV 孤岛内部"),
+        ),
+        default='HARMONIC',
+    )
 
     @classmethod
     def poll(cls, context):
         sess = _load_session(context.scene)
-        return (sess is not None and int(sess.get("src_island", -1)) >= 0
+        return (sess is not None and bool(_target_island_list(sess))
                 and int(sess.get("tgt_island", -1)) >= 0)
 
     def execute(self, context):
@@ -3240,26 +3186,44 @@ class XQFA_OT_UVAlignSolve(bpy.types.Operator):
                 self.report({'WARNING'}, "[UV对齐] 没有可用锚点")
                 return {'CANCELLED'}
 
-            pos, _flips, free_interior = _solve_with_anchors(
-                static, anchors, manual_keys, boundary_shift=0.006)
-            ok = _write_work_uv(static, sess, pos)
-            if not ok:
-                self.report({'WARNING'}, "[UV对齐] 目标活动 UV 层不存在，请重新初始化")
-                return {'CANCELLED'}
-            _SIDE_CACHE.clear()
-
-            stats = _evaluate_solution(static, pos)
-            stats["free_interior"] = int(free_interior)
-            stats["manual_anchors"] = int(len(manual_keys))
+            mode = self.mode
+            if mode in ('RIGID', 'FIT_INSIDE'):
+                loop_uvs, area_factor = _solve_rigid_or_fit(
+                    static, anchors, fit_inside=(mode == 'FIT_INSIDE'),
+                    work_name=sess.get("work_uv") or static.get("src_uv"))
+                if loop_uvs is None:
+                    self.report({'WARNING'}, "[UV对齐] 源孤岛边界缺失，无法执行该算法")
+                    return {'CANCELLED'}
+                ok = _write_work_uv_loops(static, sess, loop_uvs)
+                if not ok:
+                    self.report({'WARNING'}, "[UV对齐] 目标活动 UV 层不存在，请重新初始化")
+                    return {'CANCELLED'}
+                _SIDE_CACHE.clear()
+                stats = _rigid_stats(static, area_factor)
+                stats["free_interior"] = 0
+                stats["manual_anchors"] = int(len(manual_keys))
+            else:
+                pos, _flips, free_interior = _solve_with_anchors(
+                    static, anchors, manual_keys, boundary_shift=0.006)
+                ok = _write_work_uv(static, sess, pos)
+                if not ok:
+                    self.report({'WARNING'}, "[UV对齐] 目标活动 UV 层不存在，请重新初始化")
+                    return {'CANCELLED'}
+                _SIDE_CACHE.clear()
+                stats = _evaluate_solution(static, pos)
+                stats["free_interior"] = int(free_interior)
+                stats["manual_anchors"] = int(len(manual_keys))
             sess["stats"] = stats
             sess["solved"] = True
-            for key, isl in (("processed_src", sess.get("src_island", -1)),
-                             ("processed_tgt", sess.get("tgt_island", -1))):
-                isl = int(isl)
-                if isl >= 0:
-                    vals = set(int(v) for v in (sess.get(key) or []))
-                    vals.add(isl)
-                    sess[key] = sorted(vals)
+            src_vals = set(int(v) for v in (sess.get("processed_src") or []))
+            for isl in _target_island_list(sess):
+                src_vals.add(int(isl))
+            sess["processed_src"] = sorted(src_vals)
+            ti = int(sess.get("tgt_island", -1))
+            if ti >= 0:
+                tgt_vals = set(int(v) for v in (sess.get("processed_tgt") or []))
+                tgt_vals.add(ti)
+                sess["processed_tgt"] = sorted(tgt_vals)
             _save_session(scene, sess)
         _update_filter_masks(scene)
         _redraw_all()
@@ -3305,28 +3269,27 @@ def _exit_layout_finalize(win):
     if not top_views:
         _LAYOUT_BUILDING = False
         return
-    top = max(top_views, key=lambda a: a.y)
+    top = max(top_views, key=lambda a: (a.y, a.height))
     bots = _find_bottom_areas(win, [top], include_views=True)
-    if len(bots) < 2:
-        if not _defer(_exit_layout_phase, win.as_pointer(), 5):
+    if len(bots) < 2 and _UVWORK_LAYOUT is not None and _UVWORK_SNAPSHOT:
+        if not _defer(_exit_layout_phase, win.as_pointer(), 2):
             _LAYOUT_BUILDING = False
         return
-    _restore_bottom_ui_ordered(win, bots)
+    if len(bots) >= 2:
+        _restore_bottom_ui_ordered(win, bots)
     scene = win.scene
     sess = _load_session(scene)
     if sess is not None:
         _restore_isolated_objects(scene, sess)
         src = bpy.data.objects.get(sess.get("src_obj", ""))
         tgt = bpy.data.objects.get(sess.get("tgt_obj", ""))
-        for a in top_views:
-            r3d = getattr(a.spaces.active, "region_3d", None)
-            if r3d is not None:
-                rot = r3d.view_rotation.copy()
-                persp = r3d.view_perspective
-                if persp not in ('ORTHO', 'PERSP'):
-                    persp = 'ORTHO'
-                _frame_objects(a, [o for o in (src, tgt) if o is not None], rot, persp)
-                break
+        r3d = getattr(top.spaces.active, "region_3d", None)
+        if r3d is not None:
+            rot = r3d.view_rotation.copy()
+            persp = r3d.view_perspective
+            if persp not in ('ORTHO', 'PERSP'):
+                persp = 'ORTHO'
+            _frame_objects(top, [o for o in (src, tgt) if o is not None], rot, persp)
         if src is not None and tgt is not None:
             _restore_work_selection(win, src, tgt)
         snap = sess.get("ui_snapshot") or {}
@@ -3345,7 +3308,7 @@ def _exit_layout_finalize(win):
 
 
 def _exit_layout_phase(win_ptr, phase, attempt=0):
-    """分步把 2x2 工作视图还原回「单 3D + 底部 Image/Node 双面板」"""
+    """分步把左右两列工作视图还原回「单 3D + 底部 Image/Node 双面板」"""
     global _LAYOUT_BUILDING
     win = _find_window(win_ptr)
     layout = _UVWORK_LAYOUT
@@ -3363,47 +3326,29 @@ def _exit_layout_phase(win_ptr, phase, attempt=0):
             return None
         if phase == 0:
             views = sorted(_visible_main_views(win), key=lambda a: a.x)
-            if not views:
-                _exit_layout_finalize(win)
-                return None
-            left = views[0]
-            bots = _find_bottom_areas(win, [left], include_views=True)
-            if bots and bots[0] is not left:
-                _join_area_into(win, left, bots[0])
+            if len(views) >= 2:
+                _join_area_into(win, views[0], views[-1])
             retry(1)
         elif phase == 1:
-            views = sorted(_visible_main_views(win), key=lambda a: a.x)
-            if len(views) >= 2:
-                right = views[-1]
-                bots = _find_bottom_areas(win, [right], include_views=True)
-                if bots and bots[0] is not right:
-                    _join_area_into(win, right, bots[0])
-            retry(2)
-        elif phase == 2:
-            views = sorted(_visible_main_views(win), key=lambda a: a.x)
-            if len(views) >= 2:
-                _join_area_into(win, views[-1], views[0])
-            retry(3)
-        elif phase == 3:
             views = _visible_main_views(win)
             if len(views) != 1:
-                retry(3, attempt + 1)
+                retry(1, attempt + 1)
                 return None
             _split_area(win, views[0], 'HORIZONTAL', layout["h_factor"])
-            retry(4)
-        elif phase == 4:
+            retry(2)
+        elif phase == 2:
             views = _visible_main_views(win)
-            if len(views) < 1:
-                retry(4, attempt + 1)
+            if len(views) < 2:
+                retry(2, attempt + 1)
                 return None
-            top = max(views, key=lambda a: a.y)
+            top = max(views, key=lambda a: (a.y, a.height))
             bots = _find_bottom_areas(win, [top], include_views=True)
             if not bots:
-                retry(4, attempt + 1)
+                retry(2, attempt + 1)
                 return None
             _split_area(win, bots[0], 'VERTICAL', layout["col_factor"])
-            retry(5)
-        elif phase == 5:
+            retry(3)
+        elif phase == 3:
             _exit_layout_finalize(win)
     except Exception:
         traceback.print_exc()
@@ -3433,8 +3378,8 @@ class XQFA_OT_UVAlignExit(bpy.types.Operator):
             sess["workview_active"] = False
             _save_session(scene, sess)
         _redraw_all()
-        quad = _work_quadrants(win)
-        if quad is not None and _UVWORK_LAYOUT is not None:
+        cols = _work_columns(win)
+        if cols is not None and _UVWORK_LAYOUT is not None:
             global _LAYOUT_BUILDING
             _LAYOUT_BUILDING = True
             if not _defer(_exit_layout_phase, win.as_pointer(), 0, interval=0.0):
@@ -3484,11 +3429,8 @@ class XQFA_OT_UVAlignIslandTool(bpy.types.Operator):
             self._timer = win.event_timer_add(0.2, window=win)
         except Exception:
             self._timer = None
-        _TOOL.update(instance=self, running=True, stop=False, button_hover=None, filter_hover=None)
+        _TOOL.update(instance=self, running=True, stop=False)
         _TOOL["hover"] = {"src": -1, "tgt": -1}
-        _TOOL["button_rects"] = {}
-        _TOOL["filter_rects"] = {}
-        _TOOL["flash"] = ("左键点面选孤岛：左=源，右=目标；两边各选一个后点底部【求解】", time.time() + 3.5)
         context.window_manager.modal_handler_add(self)
         _redraw_all()
         return {'RUNNING_MODAL'}
@@ -3506,10 +3448,6 @@ class XQFA_OT_UVAlignIslandTool(bpy.types.Operator):
         _TOOL["running"] = False
         _TOOL["stop"] = False
         _TOOL["hover"] = {"src": -1, "tgt": -1}
-        _TOOL["button_rects"] = {}
-        _TOOL["button_hover"] = None
-        _TOOL["filter_rects"] = {}
-        _TOOL["filter_hover"] = None
         _redraw_all()
         # 非主动停止（意外结束/取消）且仍处于工作视图时自动恢复孤岛选择
         if not was_requested and win is not None:
@@ -3518,10 +3456,6 @@ class XQFA_OT_UVAlignIslandTool(bpy.types.Operator):
             if sess is not None and sess.get("workview_active"):
                 _defer(_start_tool, win, interval=0.1)
 
-    def _flash(self, text, secs=2.6):
-        _TOOL["flash"] = (text, time.time() + secs)
-        _redraw_all()
-
     def cancel(self, context):
         self._finish(context)
 
@@ -3529,58 +3463,17 @@ class XQFA_OT_UVAlignIslandTool(bpy.types.Operator):
         win = self.win
         hit = _view_area_under_mouse(win, event.mouse_x, event.mouse_y)
         hover = {"src": -1, "tgt": -1}
-        btn_hover = None
         if hit is not None:
-            area, region, space, side = hit
-            lx = event.mouse_x - region.x
-            ly = event.mouse_y - region.y
-            rect = _TOOL["button_rects"].get(area.as_pointer())
-            if rect is not None and rect[0] <= lx <= rect[2] and rect[1] <= ly <= rect[3]:
-                btn_hover = area.as_pointer()
-            else:
-                sess = _load_session(win.scene)
-                if sess is not None:
-                    isl, _ent = _island_at_mouse(win.scene, space, region, side,
-                                                 event.mouse_x, event.mouse_y)
-                    if isl >= 0:
-                        hover[side] = isl
-        filter_hover = None
-        fa, fr = _uv_filter_area_at(win, event.mouse_x, event.mouse_y)
-        if fa is not None:
-            f_mode = _uv_filter_rect_at(fa, fr, event.mouse_x, event.mouse_y)
-            if f_mode is not None:
-                filter_hover = (fa.as_pointer(), f_mode)
-        changed = (hover != _TOOL["hover"] or btn_hover != _TOOL.get("button_hover")
-                   or filter_hover != _TOOL.get("filter_hover"))
-        _TOOL["hover"] = hover
-        _TOOL["button_hover"] = btn_hover
-        _TOOL["filter_hover"] = filter_hover
-        if changed:
-            _redraw_all()
-
-    def _set_filter(self, mode):
-        with suppress(Exception):
-            self.win.scene.xqfa_uv_align_filter = mode
-        _redraw_all()
-
-    def _solve(self, area, region):
-        win = self.win
-        try:
-            with _override_win(win, area, region):
-                res = bpy.ops.xqfa.uv_align_solve('EXEC_DEFAULT')
-        except Exception:
-            traceback.print_exc()
-            self._flash("求解出错，详见系统控制台")
-            return
-        if 'FINISHED' in res:
+            _area, region, space, side = hit
             sess = _load_session(win.scene)
             if sess is not None:
-                st = sess.get("stats") or {}
-                self._flash("求解完成：翻面 %d/%d · 面积比中位 %.2f · p90/p10 %.2f（可改选孤岛继续处理）" % (
-                    int(st.get("flips", 0)), int(st.get("faces", 0)),
-                    float(st.get("med", 1.0)), float(st.get("spread", 1.0))), 4.0)
-        else:
-            self._flash("求解未完成：请确认左右两侧都已选好孤岛")
+                isl, _ent = _island_at_mouse(win.scene, space, region, side,
+                                             event.mouse_x, event.mouse_y)
+                if isl >= 0:
+                    hover[side] = isl
+        if hover != _TOOL["hover"]:
+            _TOOL["hover"] = hover
+            _redraw_all()
 
     def _click(self, context, event, hit):
         win = self.win
@@ -3589,39 +3482,50 @@ class XQFA_OT_UVAlignIslandTool(bpy.types.Operator):
         sess = _load_session(scene)
         if sess is None:
             return
-        lx = event.mouse_x - region.x
-        ly = event.mouse_y - region.y
-        rect = _TOOL["button_rects"].get(area.as_pointer())
-        if rect is not None and rect[0] <= lx <= rect[2] and rect[1] <= ly <= rect[3]:
-            if int(sess.get("src_island", -1)) >= 0 and int(sess.get("tgt_island", -1)) >= 0:
-                self._solve(area, region)
-            return
         isl, entry = _island_at_mouse(scene, space, region, side, event.mouse_x, event.mouse_y)
         if isl < 0 or entry is None:
-            self._flash("未点到网格表面，请点击模型上的面")
             return
-        # 左视图 side='src' = 源模型（参考，内部 tgt_*）；右视图 side='tgt' = 目标模型（被修改，内部 src_*）
-        key = "tgt_island" if side == 'src' else "src_island"
-        face_key = "tgt_faces" if side == 'src' else "src_faces"
-        if int(sess.get(key, -1)) == isl:
-            self._flash("该孤岛已是当前选中")
+        shift = bool(getattr(event, "shift", False))
+        if side == 'tgt':
+            # 右视图 = 目标模型（被修改，内部 src_*）：支持 Shift 多选，合并为同一组孤岛处理
+            cur = _target_island_list(sess)
+            if shift:
+                if isl in cur:
+                    new_list = [i for i in cur if i != isl]
+                else:
+                    new_list = sorted(cur + [int(isl)])
+            else:
+                new_list = [int(isl)]
+            if new_list == cur:
+                return
+            sess["src_islands"] = new_list
+            sess["src_island"] = new_list[0] if new_list else -1
+            sess["src_faces"] = sum(len(entry["islands"][i]) for i in new_list)
+            _invalidate_solution(sess, clear_anchors=True)
+            _save_session(scene, sess)
+            try:
+                with _override_win(win, area, region):
+                    bpy.ops.ed.undo_push(message="UV对齐：选择目标孤岛")
+            except Exception:
+                traceback.print_exc()
+            _redraw_all()
             return
-        old_pair = (int(sess.get("src_island", -1)), int(sess.get("tgt_island", -1)))
-        sess[key] = int(isl)
-        new_pair = (int(sess.get("src_island", -1)), int(sess.get("tgt_island", -1)))
-        sess[face_key] = len(entry["islands"][isl])
-        if new_pair != old_pair:
+        # 左视图 = 源模型（参考，内部 tgt_*）：单选
+        if int(sess.get("tgt_island", -1)) == isl:
+            return
+        old_state = (tuple(_target_island_list(sess)), int(sess.get("tgt_island", -1)))
+        sess["tgt_island"] = int(isl)
+        sess["tgt_faces"] = len(entry["islands"][isl])
+        new_state = (tuple(_target_island_list(sess)), int(sess.get("tgt_island", -1)))
+        if new_state != old_state:
             _invalidate_solution(sess, clear_anchors=True)
         _save_session(scene, sess)
-        cnt = len(entry["islands"][isl])
-        side_cn = "源" if side == 'src' else "目标"
-        tag = "%s孤岛 #%03d" % (side_cn, isl)
-        if new_pair[0] >= 0 and new_pair[1] >= 0:
-            self._flash("已选%s · %d 面 → 两边都选好了，点底部【求解】或侧栏求解" % (
-                tag, cnt), 3.2)
-        else:
-            self._flash("已选%s · %d 面；再在%s点选一个孤岛" % (
-                tag, cnt, "右侧" if side == 'src' else "左侧"), 3.0)
+        try:
+            with _override_win(win, area, region):
+                bpy.ops.ed.undo_push(message="UV对齐：选择源孤岛")
+        except Exception:
+            traceback.print_exc()
+        _redraw_all()
 
     def modal(self, context, event):
         if _TOOL.get("instance") is not self:
@@ -3633,8 +3537,6 @@ class XQFA_OT_UVAlignIslandTool(bpy.types.Operator):
             if _TOOL.get("stop"):
                 self._finish(context)
                 return {'FINISHED'}
-            if _TOOL.get("flash", ("", 0.0))[0]:
-                _redraw_all()
             return {'RUNNING_MODAL'}
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             try:
@@ -3644,17 +3546,6 @@ class XQFA_OT_UVAlignIslandTool(bpy.types.Operator):
             return {'PASS_THROUGH'}
         if event.type == 'LEFTMOUSE':
             if event.value == 'PRESS':
-                try:
-                    fa, fr = _uv_filter_area_at(self.win, event.mouse_x, event.mouse_y)
-                except Exception:
-                    traceback.print_exc()
-                    fa = fr = None
-                if fa is not None:
-                    f_mode = _uv_filter_rect_at(fa, fr, event.mouse_x, event.mouse_y)
-                    if f_mode is not None:
-                        self._swallow_release = True
-                        self._set_filter(f_mode)
-                        return {'RUNNING_MODAL'}
                 try:
                     hit = _view_area_under_mouse(self.win, event.mouse_x, event.mouse_y)
                 except Exception:
@@ -3673,12 +3564,6 @@ class XQFA_OT_UVAlignIslandTool(bpy.types.Operator):
                 self._swallow_release = False
                 return {'RUNNING_MODAL'}
             return {'PASS_THROUGH'}
-        if event.type == 'TAB' and event.value == 'PRESS':
-            self._flash("工作视图保持物体模式（实体着色 + 叠加层线框），无需进入编辑模式", 2.4)
-            return {'RUNNING_MODAL'}
-        if event.type == 'ESC' and event.value == 'PRESS':
-            self._flash("工作视图中孤岛选择始终开启；退出工作视图后自动关闭", 2.4)
-            return {'RUNNING_MODAL'}
         return {'PASS_THROUGH'}
 
 
@@ -3691,135 +3576,102 @@ def _draw_uv_align_panel(layout, context):
     if scene is None:
         return
     sess = _load_session(scene)
-    box = layout.box()
-    col = box.column(align=True)
+    col = layout.column(align=True)
     if sess is None:
         sel = _selected_objects_global(context)
         active = context.view_layer.objects.active
         valid = (len(sel) == 2 and all(o.type == 'MESH' for o in sel)
                  and active is not None and active in sel)
-        if valid:
-            user_src = next(o for o in sel if o is not active)
-            user_tgt = active
-            src_uvl = user_src.data.uv_layers.active
-            tgt_uvl = user_tgt.data.uv_layers.active
-            col.label(text="已选 2 个网格物体", icon='CHECKMARK')
-            col.label(text="源（参考）：%s" % user_src.name)
-            col.label(text="  活动 UV：%s" % (src_uvl.name if src_uvl else "无"))
-            col.label(text="目标（活动，直接修改）：%s" % user_tgt.name)
-            col.label(text="  活动 UV：%s" % (tgt_uvl.name if tgt_uvl else "无"))
-        else:
+        if not valid:
             col.label(text="请恰好选择 2 个网格物体", icon='INFO')
-            col.label(text="· 非活动（另一个）= 源模型（参考 UV）")
-            col.label(text="· 活动物体 = 目标模型（修改其活动 UV）")
-            col.label(text="· 当前选中 %d 个物体" % len(sel))
-        col.separator()
         row = col.row(align=True)
         row.scale_y = 1.45
         row.enabled = valid
         row.operator("xqfa.uv_align_init", text="确认并进入工作视图", icon='UV')
-        if not valid:
-            hint = col.column(align=True)
-            hint.scale_y = 0.85
-            hint.label(text="仅选中 2 个网格物体时可进入工作视图", icon='INFO')
         return
 
-    user_src_name = sess.get("tgt_obj", "")
-    user_tgt_name = sess.get("src_obj", "")
     ref_uv = sess.get("tgt_uv", "")
     target_uv = sess.get("work_uv", sess.get("src_uv", ""))
-    col.label(text="源（参考）：%s" % user_src_name, icon='UV')
-    col.label(text="  活动 UV：%s" % ref_uv)
-    col.label(text="目标（直接修改）：%s" % user_tgt_name, icon='UV')
-    col.label(text="  活动 UV：%s" % target_uv)
-    col.separator()
+    workview_active = bool(sess.get("workview_active"))
     row = col.row(align=True)
     row.scale_y = 1.4
-    row.operator("xqfa.uv_align_enter", text="进入 / 聚焦工作视图", icon='UV')
+    if workview_active:
+        row.operator("xqfa.uv_align_exit", text="退出工作视图", icon='LOOP_BACK')
+    else:
+        row.operator("xqfa.uv_align_enter", text="进入工作视图", icon='UV')
     row2 = col.row(align=True)
     row2.scale_y = 0.85
-    row2.operator("xqfa.uv_align_init", text="按当前选择重新初始化（清除结果）", icon='FILE_REFRESH')
+    row2.operator("xqfa.uv_align_init", text="重新初始化（清除结果）", icon='FILE_REFRESH')
+    if not workview_active:
+        return
 
     solved = bool(sess.get("solved"))
-    # 内部映射：源（参考）孤岛 = tgt_*，目标（被修改）孤岛 = src_*
-    tgt_isl = int(sess.get("src_island", -1))
+    # 内部映射：源（参考）孤岛 = tgt_*，目标（被修改）孤岛 = src_*（可 Shift 多选）
+    tgt_isl_list = _target_island_list(sess)
     src_isl = int(sess.get("tgt_island", -1))
-    ready = tgt_isl >= 0 and src_isl >= 0
+    ready = len(tgt_isl_list) > 0 and src_isl >= 0
 
     layout.separator()
-    box = layout.box()
-    col = box.column(align=True)
-    col.label(text="工作视图：上 3D（左源/右目标）· 下 UV（左源/右目标，无图）", icon='INFO')
-    if src_isl >= 0:
-        col.label(text="源孤岛 #%03d · %d 面" % (src_isl, int(sess.get("tgt_faces", 0))), icon='CHECKMARK')
-    else:
-        col.label(text="源孤岛：未选择（在左侧点面）", icon='RADIOBUT_OFF')
-    if tgt_isl >= 0:
-        col.label(text="目标孤岛 #%03d · %d 面" % (tgt_isl, int(sess.get("src_faces", 0))), icon='CHECKMARK')
-    else:
-        col.label(text="目标孤岛：未选择（在右侧点面）", icon='RADIOBUT_OFF')
-    row = col.row(align=True)
-    row.label(text="孤岛选择已开启（左键点面）", icon='RESTRICT_SELECT_ON')
-    col.separator()
-    col.label(text="孤岛显示过滤（UV/3D 隐藏）：")
-    frow = col.row(align=True)
+    layout.label(text="孤岛显示过滤：")
+    frow = layout.row(align=True)
     frow.prop(scene, "xqfa_uv_align_filter", expand=True)
-    col.label(text="已处理：源 %d 个 · 目标 %d 个" % (
-        len(sess.get("processed_tgt") or []), len(sess.get("processed_src") or [])))
 
     layout.separator()
-    row = layout.row(align=True)
-    row.scale_y = 1.55
-    row.enabled = ready
-    if solved:
-        row.operator("xqfa.uv_align_solve", text="重新求解并写入目标 UV（%s）" % target_uv, icon='PLAY')
-    else:
-        row.operator("xqfa.uv_align_solve", text="求解并写入目标 UV（%s）" % target_uv, icon='PLAY')
-    if not ready:
-        layout.label(text="左右各选一个 UV 孤岛后才能求解", icon='INFO')
-
-    st = sess.get("stats", {})
-    if solved:
-        box = layout.box()
-        col = box.column(align=True)
-        col.label(text="已写入目标 UV：%s" % target_uv, icon='INFO')
-        flips = int(st.get("flips", 0))
-        faces = int(st.get("faces", 0))
-        col.label(text="翻面 %d / %d 面" % (flips, faces), icon='ERROR' if flips else 'INFO')
-        col.label(text="面积比 中位 %.2f  p90/p10 %.2f" % (
-            float(st.get("med", 1.0)), float(st.get("spread", 1.0))))
-        col.label(text="最小面积比 %.3g  手工锚点 %d" % (
-            float(st.get("min_ratio", 1.0)), int(st.get("manual_anchors", 0))))
-    elif ready:
-        layout.label(text="两侧孤岛已选好：点击上方求解", icon='INFO')
+    layout.label(text="求解算法")
+    arow = layout.row(align=True)
+    arow.scale_y = 1.45
+    arow.enabled = ready
+    arow.operator("xqfa.uv_align_solve", text="谐波贴合", icon='PLAY').mode = 'HARMONIC'
+    arow.operator("xqfa.uv_align_solve", text="刚体对齐", icon='PLAY').mode = 'RIGID'
+    arow.operator("xqfa.uv_align_solve", text="缩放适配", icon='PLAY').mode = 'FIT_INSIDE'
 
     layout.separator()
-    show_adv = bool(getattr(scene, "xqfa_uv_align_show_advanced", False))
+    show_details = bool(getattr(scene, "xqfa_uv_align_show_details", False))
     row = layout.row(align=True)
     row.scale_y = 0.85
-    row.prop(scene, "xqfa_uv_align_show_advanced",
-             text="高级：自动锚点 / 3D 双点手工锚点", emboss=False,
-             icon='TRIA_DOWN' if show_adv else 'TRIA_RIGHT')
-    if show_adv:
+    row.prop(scene, "xqfa_uv_align_show_details", text="详细信息", emboss=False,
+             icon='TRIA_DOWN' if show_details else 'TRIA_RIGHT')
+    if show_details:
         box = layout.box()
         col = box.column(align=True)
+        col.label(text="源模型 UV：%s" % ref_uv)
+        col.label(text="目标模型 UV：%s" % target_uv)
+        col.separator()
+        col.label(text="工作视图：左源 3D / 右目标 3D，各自下方 1/3 自绘 UV")
+        if src_isl >= 0:
+            col.label(text="源孤岛 #%03d · %d 面" % (src_isl, int(sess.get("tgt_faces", 0))), icon='CHECKMARK')
+        else:
+            col.label(text="源孤岛：未选择", icon='RADIOBUT_OFF')
+        if tgt_isl_list:
+            if len(tgt_isl_list) == 1:
+                col.label(text="目标孤岛 #%03d · %d 面" % (
+                    tgt_isl_list[0], int(sess.get("src_faces", 0))), icon='CHECKMARK')
+            else:
+                ids = " ".join("#%03d" % i for i in tgt_isl_list)
+                col.label(text="目标孤岛 ×%d：%s · %d 面" % (
+                    len(tgt_isl_list), ids, int(sess.get("src_faces", 0))), icon='CHECKMARK')
+        else:
+            col.label(text="目标孤岛：未选择", icon='RADIOBUT_OFF')
+        col.label(text="孤岛选择：左键点面（目标模型可 Shift 多选）", icon='RESTRICT_SELECT_ON')
+        col.separator()
+        col.label(text="已处理：源 %d 个 · 目标 %d 个" % (
+            len(sess.get("processed_tgt") or []), len(sess.get("processed_src") or [])))
         auto_n = len(sess.get("auto_anchors", {}))
-        man_n = len(sess.get("manual_anchors", {}))
-        col.label(text="自动锚点 %d  手工锚点 %d" % (auto_n, man_n))
-        if sess.get("auto_info"):
-            col.label(text=sess["auto_info"])
-        col.prop(scene, "xqfa_uv_align_show_overlay", text="UV 编辑器显示叠合与锚点")
-        c = col.column(align=True)
-        c.enabled = ready
-        c.operator("xqfa.uv_align_auto_anchor", text="预计算自动锚点", icon='SNAP_ON')
-        c.operator("xqfa.uv_align_pick", text="3D 双点拾取手工锚点", icon='EYEDROPPER')
-        hint = col.column(align=True)
-        hint.scale_y = 0.8
-        hint.label(text="改选孤岛会清空自动/手工锚点与求解结果")
-
-    layout.separator()
-    row = layout.row(align=True)
-    row.operator("xqfa.uv_align_exit", text="退出工作视图（合并左右视图）", icon='LOOP_BACK')
+        if auto_n or sess.get("auto_info"):
+            col.separator()
+            col.label(text="自动锚点 %d" % auto_n)
+            if sess.get("auto_info"):
+                col.label(text=sess["auto_info"])
+        st = sess.get("stats", {})
+        if solved:
+            col.separator()
+            col.label(text="已写入目标 UV：%s" % target_uv, icon='INFO')
+            flips = int(st.get("flips", 0))
+            faces = int(st.get("faces", 0))
+            col.label(text="翻面 %d / %d 面" % (flips, faces), icon='ERROR' if flips else 'INFO')
+            col.label(text="面积比 中位 %.2f  p90/p10 %.2f" % (
+                float(st.get("med", 1.0)), float(st.get("spread", 1.0))))
+            col.label(text="最小面积比 %.3g" % float(st.get("min_ratio", 1.0)))
 
 
 class XQFA_PT_UVAlignImage(bpy.types.Panel):
@@ -3859,8 +3711,6 @@ classes = (
     XQFA_OT_UVAlignExit,
     XQFA_OT_UVAlignIslandTool,
     XQFA_OT_UVAlignPair,
-    XQFA_OT_UVAlignAutoAnchor,
-    XQFA_OT_UVAlignPick,
     XQFA_OT_UVAlignSolve,
     XQFA_PT_UVAlignImage,
     XQFA_PT_UVAlignView3D,
@@ -3871,15 +3721,12 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
 
-    bpy.types.Scene.xqfa_uv_align_show_overlay = bpy.props.BoolProperty(
-        name="显示叠合与锚点", default=True,
-        description="在 UV 编辑器绘制目标轮廓、源轮廓与锚点连线（单视图模式 3D 视图绘制叠合线框）")
-    bpy.types.Scene.xqfa_uv_align_show_advanced = bpy.props.BoolProperty(
-        name="显示高级选项", default=False,
-        description="展开自动锚点、3D 双点手工锚点等高级工具")
+    bpy.types.Scene.xqfa_uv_align_show_details = bpy.props.BoolProperty(
+        name="显示详细信息", default=False,
+        description="展开显示工作视图与求解的详细信息")
     bpy.types.Scene.xqfa_uv_align_filter = bpy.props.EnumProperty(
         name="孤岛显示",
-        description="按处理状态隐藏显示底部 UV 观察区与 3D 视图中的孤岛",
+        description="按处理状态隐藏显示 3D 视图与其下方自绘 UV 中的孤岛",
         items=(
             ('ALL', "全部", "显示全部 UV 孤岛"),
             ('UNPROCESSED', "未处理", "隐藏已处理孤岛，仅显示尚未处理的孤岛"),
@@ -3902,23 +3749,28 @@ def register():
         _draw_3d_overlay_view, (), 'WINDOW', 'POST_VIEW')))
     _DRAW_HANDLES.append((bpy.types.SpaceView3D, bpy.types.SpaceView3D.draw_handler_add(
         _draw_3d_overlay_pixel, (), 'WINDOW', 'POST_PIXEL')))
-    _DRAW_HANDLES.append((bpy.types.SpaceImageEditor, bpy.types.SpaceImageEditor.draw_handler_add(
-        _draw_uv_overlay, (), 'WINDOW', 'POST_PIXEL')))
     with suppress(Exception):
         bpy.app.driver_namespace["XQFA_UV_ALIGN_DRAW_HANDLES"] = [
             (cls.__name__, handle) for cls, handle in _DRAW_HANDLES]
 
     # 启动时同步残留的隐藏蒙版：工作视图仍在则按过滤模式重建，否则清理
-    has_active = False
-    for sc in bpy.data.scenes:
-        sess = _load_session(sc)
-        if sess is not None and sess.get("workview_active"):
-            has_active = True
-            with suppress(Exception):
+    # 插件注册阶段 bpy.data 可能处于受限状态，访问失败时忽略，待首次操作时再处理
+    with suppress(Exception):
+        has_active = False
+        for sc in bpy.data.scenes:
+            sess = _load_session(sc)
+            if sess is not None and sess.get("workview_active"):
+                has_active = True
                 _update_filter_masks(sc)
-    if not has_active:
-        with suppress(Exception):
+        if not has_active:
             _cleanup_filter_masks_all()
+
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        with suppress(Exception):
+            if _on_undo_redo in handlers:
+                handlers.remove(_on_undo_redo)
+        with suppress(Exception):
+            handlers.append(_on_undo_redo)
 
 
 def unregister():
@@ -3936,10 +3788,13 @@ def unregister():
     _DRAW_HANDLES.clear()
     with suppress(Exception):
         bpy.app.driver_namespace.pop("XQFA_UV_ALIGN_DRAW_HANDLES", None)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        with suppress(Exception):
+            if _on_undo_redo in handlers:
+                handlers.remove(_on_undo_redo)
 
     for name in (
-        'xqfa_uv_align_show_overlay',
-        'xqfa_uv_align_show_advanced',
+        'xqfa_uv_align_show_details',
         'xqfa_uv_align_filter',
     ):
         if hasattr(bpy.types.Scene, name):

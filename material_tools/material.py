@@ -2535,8 +2535,12 @@ def register():
     bpy.types.Scene.xqfa_channel_pack_presets = CollectionProperty(type=XQFA_ChannelPackPreset)
 
     # 预设来自插件目录的 JSON 文件：载入现有场景，并在打开工程后同步
-    for scene in bpy.data.scenes:
-        _load_presets(scene)
+    # 注册阶段 bpy.data 可能处于受限状态，访问失败时交由 load_post 或首次使用时处理
+    try:
+        for scene in bpy.data.scenes:
+            _load_presets(scene)
+    except Exception:
+        pass
     if _load_presets_all_scenes not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_load_presets_all_scenes)
     try:

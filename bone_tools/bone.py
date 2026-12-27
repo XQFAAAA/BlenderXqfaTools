@@ -1,5 +1,6 @@
 # type: ignore
 import bpy
+from mathutils import Matrix
 
 from bpy_extras.io_utils import ImportHelper
 from ..panel import panel_is_visible
@@ -706,6 +707,177 @@ class O_BoneRenameMapping(bpy.types.Operator, ImportHelper):
         return {'FINISHED'}
 
 
+class O_BoneAttachFromCSV(bpy.types.Operator, ImportHelper):
+    bl_idname = "xqfa.bone_attach"
+    bl_label = "附加骨骼"
+    bl_description = "按CSV指定的骨骼列，将选择骨架中的骨骼附加到活动骨架；父级按原父级同名在活动骨架中查找，找不到则不设置父级"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        armatures = [obj for obj in context.selected_objects if obj.type == 'ARMATURE']
+        if len(armatures) != 2:
+            cls.poll_message_set("需要选择两个骨架")
+            return False
+        active = context.active_object
+        if active is None or active.type != 'ARMATURE' or active not in armatures:
+            cls.poll_message_set("请将接收骨骼的骨架设为活动对象")
+            return False
+        return True
+
+    filename_ext = ".csv"
+    filter_glob: bpy.props.StringProperty(
+        default="*.csv",
+        options={'HIDDEN'},
+    )
+    skip_first_row: bpy.props.BoolProperty(
+        name="跳过首行",
+        description="首行是表头/说明行时勾选，不参与数据处理",
+        default=True,
+    )
+    col_bone: bpy.props.IntProperty(
+        name="附加骨骼列",
+        description="包含要附加的骨骼名称的列号（从1开始）",
+        default=1,
+        min=1,
+    )
+
+    def draw(self, context):
+        _draw_csv_import_ui(self.layout, self, (("col_bone", "附", "附加骨骼", 'COLLECTION_COLOR_02'),))
+
+    def execute(self, context):
+        target_armature = context.active_object
+        source_armature = next(
+            obj for obj in context.selected_objects
+            if obj.type == 'ARMATURE' and obj != target_armature
+        )
+
+        csv_data, err = _read_csv_file(self.filepath)
+        if err:
+            self.report({'ERROR'}, err)
+            return {'CANCELLED'}
+
+        bone_col = _col_index(self.col_bone)
+        bone_names = []
+        seen = set()
+        skipped_rows = 0
+        for row in (csv_data[1:] if self.skip_first_row else csv_data):
+            if len(row) <= bone_col:
+                skipped_rows += 1
+                continue
+            value = str(row[bone_col]).strip()
+            if not value or value == "None" or value in seen:
+                continue
+            seen.add(value)
+            bone_names.append(value)
+
+        if not bone_names:
+            self.report({'ERROR'}, "CSV中没有有效的骨骼名称")
+            return {'CANCELLED'}
+
+        source_bones = source_armature.data.bones
+        if target_armature.mode == 'EDIT':
+            existing_names = set(target_armature.data.edit_bones.keys())
+        else:
+            existing_names = set(target_armature.data.bones.keys())
+        missing_names = [name for name in bone_names if name not in source_bones]
+        attach_names = [name for name in bone_names
+                        if name in source_bones and name not in existing_names]
+        if not attach_names:
+            self.report({'WARNING'}, "选择骨架中没有可附加的骨骼")
+            return {'CANCELLED'}
+
+        target_world_inv = target_armature.matrix_world.inverted()
+        source_world = source_armature.matrix_world
+
+        original_mode = target_armature.mode
+        if original_mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        context.view_layer.objects.active = target_armature
+        bpy.ops.object.mode_set(mode='EDIT')
+        edit_bones = target_armature.data.edit_bones
+
+        # 先创建全部骨骼，再统一设置父级（父级可能是本次同时附加的骨骼）
+        for name in attach_names:
+            src_bone = source_bones[name]
+            new_bone = edit_bones.new(name)
+
+            # 把源骨骼静置变换转到活动骨架的局部空间，保持世界位置与朝向
+            src_matrix_world = source_world @ src_bone.matrix_local
+            target_matrix = target_world_inv @ src_matrix_world
+            head = target_matrix.translation
+            tail = target_world_inv @ (source_world @ src_bone.tail_local)
+            rot3 = target_matrix.to_3x3()
+            col_x = rot3.col[0].normalized()
+            col_y = rot3.col[1].normalized()
+            col_z = rot3.col[2].normalized()
+            rot3 = Matrix((col_x, col_y, col_z)).transposed()
+            _axis, roll = bpy.types.Bone.AxisRollFromMatrix(rot3)
+
+            new_bone.head = head
+            new_bone.tail = tail
+            new_bone.roll = roll
+            new_bone.use_deform = src_bone.use_deform
+            new_bone.head_radius = src_bone.head_radius
+            new_bone.tail_radius = src_bone.tail_radius
+            new_bone.envelope_distance = src_bone.envelope_distance
+
+        for name in attach_names:
+            src_bone = source_bones[name]
+            new_bone = edit_bones.get(name)
+            if new_bone is None:
+                continue
+            parent_name = src_bone.parent.name if src_bone.parent else None
+            new_bone.parent = edit_bones.get(parent_name) if parent_name else None
+            new_bone.use_connect = False
+
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # 把附加的骨骼放进独立集合，便于在骨骼集合中筛选
+        collection = target_armature.data.collections.get("附加骨骼")
+        if collection is None:
+            collection = target_armature.data.collections.new("附加骨骼")
+        for name in attach_names:
+            bone = target_armature.data.bones.get(name)
+            if bone:
+                collection.assign(bone)
+
+        # 保留源骨骼的自定义骨骼形状设置
+        source_pose_bones = source_armature.pose.bones
+        target_pose_bones = target_armature.pose.bones
+        for name in attach_names:
+            src_pbone = source_pose_bones.get(name)
+            dst_pbone = target_pose_bones.get(name)
+            if not src_pbone or not dst_pbone:
+                continue
+            dst_pbone.custom_shape = src_pbone.custom_shape
+            dst_pbone.custom_shape_scale_xyz = src_pbone.custom_shape_scale_xyz
+            dst_pbone.custom_shape_translation = src_pbone.custom_shape_translation
+            dst_pbone.custom_shape_rotation_euler = src_pbone.custom_shape_rotation_euler
+            dst_pbone.use_custom_shape_bone_size = src_pbone.use_custom_shape_bone_size
+            dst_pbone.custom_shape_wire_width = src_pbone.custom_shape_wire_width
+            dst_pbone.use_transform_at_custom_shape = src_pbone.use_transform_at_custom_shape
+            dst_pbone.use_transform_around_custom_shape = src_pbone.use_transform_around_custom_shape
+            src_transform_bone = src_pbone.custom_shape_transform
+            if src_transform_bone:
+                dst_pbone.custom_shape_transform = target_pose_bones.get(src_transform_bone.name)
+            else:
+                dst_pbone.custom_shape_transform = None
+
+        if original_mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode=original_mode)
+
+        self.report({'INFO'}, f"已附加 {len(attach_names)} 根骨骼到 '{target_armature.name}'")
+        if missing_names:
+            self.report({'WARNING'}, f"选择骨架中未找到 {len(missing_names)} 根骨骼，已跳过")
+        skipped_existing = len(bone_names) - len(missing_names) - len(attach_names)
+        if skipped_existing:
+            self.report({'WARNING'}, f"活动骨架中已存在 {skipped_existing} 根同名骨骼，已跳过")
+        if skipped_rows:
+            self.report({'WARNING'}, f"有 {skipped_rows} 行列宽不足已跳过")
+        return {'FINISHED'}
+
+
 class O_BoneCSVSelect(bpy.types.Operator, ImportHelper):
     bl_idname = "xqfa.csv_bone_sel"
     bl_label = "选择骨骼"
@@ -951,6 +1123,7 @@ class P_VertexGroups(bpy.types.Panel):
         col.operator(O_BoneCSVSelect.bl_idname, text=O_BoneCSVSelect.bl_label, icon="PLAY")
         col.operator(O_BoneSimpleMapping.bl_idname, icon="PLAY")
         col.operator(O_BoneRenameMapping.bl_idname, icon="PLAY")
+        col.operator(O_BoneAttachFromCSV.bl_idname, icon="PLAY")
 
 
 
@@ -965,6 +1138,7 @@ classes = (
     VG_OT_merge_to_active,
     O_BoneSimpleMapping,
     O_BoneRenameMapping,
+    O_BoneAttachFromCSV,
     O_BoneCSVSelect,
     O_BonePosePrint,
     O_ClearArmatureModifiers,

@@ -29,27 +29,19 @@ class PG_BonePoseWorldProps(bpy.types.PropertyGroup):
         description="基于骨架坐标系"
     )
 
-    # 新增：用于控制移动操作的轴向开关
-    move_x: bpy.props.BoolProperty(
-        name="X轴", 
-        default=True,
-        description="启用X轴方向的移动"
-    )
-    move_y: bpy.props.BoolProperty(
-        name="Y轴", 
-        default=True,
-        description="启用Y轴方向的移动"
-    )
-    move_z: bpy.props.BoolProperty(
-        name="Z轴", 
-        default=True,
-        description="启用Z轴方向的移动"
-    )
-
-    apply_constraint: bpy.props.BoolProperty(
-        name="应用约束",
-        default=True,
-        description="启用时将应用约束，禁用时只添加约束但不应用（如果骨骼轴向不对，局部Y轴不理想）"
+    # 阻尼追踪约束的追踪轴
+    track_axis: bpy.props.EnumProperty(
+        name="追踪轴",
+        description="阻尼追踪约束的追踪轴，决定骨骼的哪个轴向指向活动骨骼",
+        items=[
+            ('TRACK_X', "X", "局部X轴指向目标"),
+            ('TRACK_Y', "Y", "局部Y轴指向目标"),
+            ('TRACK_Z', "Z", "局部Z轴指向目标"),
+            ('TRACK_NEGATIVE_X', "-X", "局部-X轴指向目标"),
+            ('TRACK_NEGATIVE_Y', "-Y", "局部-Y轴指向目标"),
+            ('TRACK_NEGATIVE_Z', "-Z", "局部-Z轴指向目标"),
+        ],
+        default='TRACK_Y',
     )
 
     #复制骨骼时的起始编号（记住上次输入的值，作为弹窗默认值）
@@ -544,17 +536,15 @@ class O_BonePoseDuplicateWithPose(bpy.types.Operator):
 class O_BonePoseMoveToActive(bpy.types.Operator):
     '''
     骨骼移动工具代码说明
-    1. 多骨架骨骼处理
-    - **问题识别**：选中的骨骼可能来自不同的骨架对象
-    - **解决方案**
+    1. 使用 Blender 自带的「复制位置」约束将选中骨骼移动到活动骨骼位置，并直接应用约束
+    2. 多骨架骨骼处理
     - 通过 `pose_bone.id_data` 获取每个骨骼所属的骨架对象
-    - 为每个骨骼使用其所属骨架的正确变换矩阵计算世界坐标
-    - 分别处理每个骨架中的骨骼移动操作
-    2. 世界坐标直接移动：获得骨骼的世界坐标后，把轴向过滤后的平移写入骨骼世界矩阵，直接赋值 pose_bone.matrix
+    - 约束应用只作用于活动对象的活动骨骼，需逐根骨骼切换活动对象与活动骨骼后再应用
+    3. 父级优先应用：父级先应用约束，避免父级移动带动已对齐的子级
     '''
     bl_idname = "xqfa.pose_move_to_active"
     bl_label = "移动:选择-->活动"
-    bl_description = "将选中的骨骼移动到活动骨骼的位置（支持多骨架）"
+    bl_description = "使用复制位置约束将选中的骨骼移动到活动骨骼的位置并直接应用约束（支持多骨架）"
     bl_options = {'REGISTER', 'UNDO'}
     
     @classmethod
@@ -567,62 +557,15 @@ class O_BonePoseMoveToActive(bpy.types.Operator):
                 context.active_pose_bone)
     
     def execute(self, context):
-        # 获取控制轴向移动的布尔属性
-        props = context.scene.bone_pose_world_props
-        move_x = props.move_x
-        move_y = props.move_y
-        move_z = props.move_z
-        
-        if not (move_x or move_y or move_z):
-            self.report({'WARNING'}, "X, Y, Z 轴分量至少要选择一个才能移动")
-            return {'CANCELLED'}
-        
-        # 获取当前选中的姿态骨骼
-        selected_pose_bones = context.selected_pose_bones
-        
-        # 获取活动骨骼
+        # 获取活动骨骼（目标）与其余选中骨骼（待移动）
         active_pose_bone = context.active_pose_bone
-        
-        # 获取活动骨骼所属的骨架对象
-        active_armature_obj = active_pose_bone.id_data
-        active_armature_matrix = active_armature_obj.matrix_world
-        active_bone_matrix_world = active_armature_matrix @ active_pose_bone.matrix
-        active_bone_location_world = active_bone_matrix_world.translation
-        
-        # 基于当前状态，为每根骨骼预先计算目标世界矩阵（世界空间轴向过滤平移）
-        targets = []
-        for pose_bone in selected_pose_bones:
-            if pose_bone == active_pose_bone:
-                continue  # 跳过活动骨骼本身
+        targets = [pose_bone for pose_bone in context.selected_pose_bones
+                   if pose_bone != active_pose_bone]
+        if not targets:
+            self.report({'WARNING'}, "没有可移动的骨骼")
+            return {'CANCELLED'}
 
-            # 获取当前骨骼所属的骨架对象
-            bone_armature_obj = pose_bone.id_data
-
-            # 获取当前骨骼的世界坐标位置
-            bone_armature_matrix = bone_armature_obj.matrix_world
-            bone_matrix_world = bone_armature_matrix @ pose_bone.matrix
-            bone_location_world = bone_matrix_world.translation
-
-            # 计算需要移动的完整向量（在世界坐标系中）
-            move_vector_full_world = active_bone_location_world - bone_location_world
-
-            # 根据轴向开关过滤移动向量
-            move_vector_filtered_world = Vector((
-                move_vector_full_world.x if move_x else 0.0,
-                move_vector_full_world.y if move_y else 0.0,
-                move_vector_full_world.z if move_z else 0.0
-            ))
-
-            # 如果过滤后的向量是零向量，则跳过移动
-            if move_vector_filtered_world.length_squared < 1e-6:
-                continue
-
-            # 世界空间平移：直接加到骨骼世界矩阵的平移分量上
-            new_world_matrix = bone_matrix_world.copy()
-            new_world_matrix.translation += move_vector_filtered_world
-            targets.append((pose_bone, bone_armature_matrix, new_world_matrix))
-
-        # 按父级深度排序后赋值（父级优先），避免父级赋值带动子级破坏已对齐的结果
+        # 按父级深度排序（父级优先），避免父级应用约束后带动已对齐的子级
         def _parent_depth(pose_bone):
             depth = 0
             pb = pose_bone.parent
@@ -631,14 +574,46 @@ class O_BonePoseMoveToActive(bpy.types.Operator):
                 pb = pb.parent
             return depth
 
-        targets.sort(key=lambda item: _parent_depth(item[0]))
-        for pose_bone, bone_armature_matrix, new_world_matrix in targets:
-            pose_bone.matrix = bone_armature_matrix.inverted() @ new_world_matrix
+        targets.sort(key=_parent_depth)
 
-        # 更新场景
+        # 记录原始活动对象与各骨架的活动骨骼，结束后恢复
+        original_active_object = context.view_layer.objects.active
+        original_active_bones = {}
+        for pose_bone in context.selected_pose_bones:
+            armature_obj = pose_bone.id_data
+            if armature_obj not in original_active_bones:
+                original_active_bones[armature_obj] = armature_obj.data.bones.active
+
+        moved = 0
+        for pose_bone in targets:
+            armature_obj = pose_bone.id_data
+
+            # 约束应用只作用于活动骨骼，先切换到该骨骼所属骨架并设为活动骨骼
+            context.view_layer.objects.active = armature_obj
+            armature_obj.data.bones.active = pose_bone.bone
+
+            # 添加 Blender 自带的复制位置约束
+            constraint = pose_bone.constraints.new('COPY_LOCATION')
+            constraint.name = "temp_move_to_active"
+            constraint.target = active_pose_bone.id_data
+            constraint.subtarget = active_pose_bone.name
+
+            # 直接应用约束
+            result = bpy.ops.constraint.apply(constraint=constraint.name, owner='BONE')
+            if 'FINISHED' in result:
+                moved += 1
+            else:
+                pose_bone.constraints.remove(constraint)
+                self.report({'WARNING'}, f"无法应用骨骼 '{pose_bone.name}' 的复制位置约束")
+            context.view_layer.update()
+
+        # 恢复原始活动对象与活动骨骼
+        for armature_obj, active_bone in original_active_bones.items():
+            armature_obj.data.bones.active = active_bone
+        context.view_layer.objects.active = original_active_object
         context.view_layer.update()
 
-        self.report({'INFO'}, f"已移动 {len(targets)} 个骨骼到活动骨骼位置（X:{move_x}, Y:{move_y}, Z:{move_z}）")
+        self.report({'INFO'}, f"已使用复制位置约束移动 {moved} 个骨骼到活动骨骼位置")
         return {'FINISHED'}
     
 
@@ -649,7 +624,7 @@ class O_BonePoseRotateToActive(bpy.types.Operator):
     """
     bl_idname = "xqfa.pose_rotate_to_active"
     bl_label = "旋转:选择-->活动"
-    bl_description = "使用阻尼追踪约束，旋转选中骨骼(A)，使A指向活动骨骼(B)的位置"
+    bl_description = "使用阻尼追踪约束并直接应用约束，旋转选中骨骼(A)，使A指向活动骨骼(B)的位置"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -665,9 +640,9 @@ class O_BonePoseRotateToActive(bpy.types.Operator):
         return True
 
     def execute(self, context):
-        # 获取是否应用约束的设置
+        # 获取阻尼追踪约束的追踪轴
         props = context.scene.bone_pose_world_props
-        apply_constraint = props.apply_constraint
+        track_axis = props.track_axis
 
         # 1. 识别 A, B 骨骼
         selected_non_active_bones = [
@@ -691,16 +666,15 @@ class O_BonePoseRotateToActive(bpy.types.Operator):
         damped_track_constraint.name = "temp_rotate_to_active"
         damped_track_constraint.target = pose_bone_B.id_data
         damped_track_constraint.subtarget = pose_bone_B.name
-        damped_track_constraint.track_axis = 'TRACK_Y'  # 可以根据需要调整跟踪轴
+        damped_track_constraint.track_axis = track_axis
 
-        # 根据设置决定是否应用约束
-        if apply_constraint:
-            # 应用约束
-            bpy.ops.constraint.apply(constraint=damped_track_constraint.name, owner='BONE')
+        # 直接应用约束
+        result = bpy.ops.constraint.apply(constraint=damped_track_constraint.name, owner='BONE')
+        if 'FINISHED' in result:
             action_text = "已应用"
         else:
-            # 不应用约束，只添加约束
-            action_text = "已添加"
+            pose_bone_A.constraints.remove(damped_track_constraint)
+            action_text = "应用失败"
 
         # 恢复原始选择状态
         context.view_layer.objects.active = original_active
@@ -714,7 +688,8 @@ class O_BonePoseRotateToActive(bpy.types.Operator):
         context.view_layer.objects.active = pose_bone_B.id_data
         pose_bone_B.id_data.data.bones.active = pose_bone_B.bone
         context.view_layer.update()
-        self.report({'INFO'}, f"选中骨骼 '{pose_bone_A.name}' {action_text}阻尼追踪约束指向 '{pose_bone_B.name}'")
+        level = 'INFO' if action_text == "已应用" else 'WARNING'
+        self.report({level}, f"选中骨骼 '{pose_bone_A.name}' {action_text}阻尼追踪约束指向 '{pose_bone_B.name}'")
         return {'FINISHED'}
 
 class O_BonePoseXYZRotateToActive(bpy.types.Operator):
@@ -1073,21 +1048,13 @@ class P_BonePose(bpy.types.Panel):
 
             # 移动功能
             col = layout.column(align=True)
-            row = col.row(align=True)
-            # 将行分割为两部分，第一部分占50%，第二部分占50%
-            split = row.split(factor=0.5, align=True)
-            # 第一部分：操作符按钮，占一半宽度
-            split.operator(O_BonePoseMoveToActive.bl_idname, text=O_BonePoseMoveToActive.bl_label, icon='CON_LOCLIKE')
-            # 第二部分：三个轴向开关，平分另一半宽度
-            row_axes = split.row(align=True)
-            row_axes.prop(props, "move_x", text="X", toggle=True)
-            row_axes.prop(props, "move_y", text="Y", toggle=True)
-            row_axes.prop(props, "move_z", text="Z", toggle=True)
+            col.operator(O_BonePoseMoveToActive.bl_idname, text=O_BonePoseMoveToActive.bl_label, icon='CON_LOCLIKE')
             
-            # 旋转功能 (新增)
+            # 旋转功能
             row = col.row(align=True)
             row.operator(O_BonePoseRotateToActive.bl_idname, text=O_BonePoseRotateToActive.bl_label, icon='CON_ROTLIKE')
-            row.prop(props, "apply_constraint", text="应用约束", toggle=True)
+            row = col.row(align=True)
+            row.prop(props, "track_axis", expand=True)
             row = col.row(align=True)
             split = row.split(factor=0.5, align=True)
             split.operator(O_BonePoseXYZRotateToActive.bl_idname, text=O_BonePoseXYZRotateToActive.bl_label, icon='CON_ROTLIKE')

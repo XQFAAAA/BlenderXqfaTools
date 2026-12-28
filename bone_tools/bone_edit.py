@@ -385,6 +385,61 @@ class O_BoneStraightenTwist(bpy.types.Operator):
 
 ########################## Divider ##########################
 
+class O_BoneEditRotateLocal(bpy.types.Operator):
+    bl_idname = "xqfa.edit_rotate_local"
+    bl_label = "旋转骨骼"
+    bl_description = "绕每根选中骨骼自身的局部坐标轴旋转指定角度（点击后可在左下角调整旋转轴与角度）"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    axis: bpy.props.EnumProperty(
+        name="旋转轴",
+        description="绕骨骼局部坐标系的哪个轴旋转",
+        items=[
+            ('X', "X", "绕骨骼局部X轴旋转"),
+            ('Y', "Y", "绕骨骼局部Y轴旋转"),
+            ('Z', "Z", "绕骨骼局部Z轴旋转"),
+        ],
+        default='X',
+    )
+    angle: bpy.props.FloatProperty(
+        name="角度",
+        description="旋转角度",
+        default=math.radians(90.0),
+        subtype='ANGLE',
+    )
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE' or context.mode != 'EDIT_ARMATURE':
+            cls.poll_message_set("需在骨骼编辑模式下使用")
+            return False
+        return bool(context.selected_bones)
+
+    def execute(self, context):
+        armature_obj = context.object
+        if not armature_obj or armature_obj.type != 'ARMATURE':
+            self.report({'WARNING'}, "未选择骨架对象")
+            return {'CANCELLED'}
+
+        selected_bones = context.selected_editable_bones
+        if not selected_bones:
+            self.report({'WARNING'}, "没有选中任何骨骼")
+            return {'CANCELLED'}
+
+        # 骨骼局部坐标系下的旋转（绕骨骼头部，即骨骼矩阵原点），仅作用于选中的骨骼本身
+        local_rotation = Matrix.Rotation(self.angle, 4, self.axis)
+        for bone in selected_bones:
+            bone.matrix = bone.matrix @ local_rotation
+
+        context.view_layer.update()
+        self.report({'INFO'},
+                    f"已绕局部{self.axis}轴旋转 {len(selected_bones)} 根骨骼 {math.degrees(self.angle):.2f}°")
+        return {'FINISHED'}
+
+
+########################## Divider ##########################
+
 class O_BoneEditCopyPaste(BoneTransformCopyPasteBase):
     """复制/粘贴编辑骨骼变换数据（位置、欧拉、四元数、矩阵）"""
     bl_idname = "xqfa.edit_copy_paste"
@@ -451,6 +506,9 @@ class P_BoneEdit(bpy.types.Panel):
 
             row = col.row(align=True)
             row.operator(O_BoneStraightenTwist.bl_idname, text=O_BoneStraightenTwist.bl_label, icon='DRIVER_ROTATIONAL_DIFFERENCE')
+
+            row = col.row(align=True)
+            row.operator(O_BoneEditRotateLocal.bl_idname, text=O_BoneEditRotateLocal.bl_label, icon='CON_ROTLIKE')
 
             # 骨骼矩阵
             row = layout.row()
@@ -522,6 +580,7 @@ classes = (
     O_BoneAllConnect,
     O_BoneReorient,
     O_BoneStraightenTwist,
+    O_BoneEditRotateLocal,
     O_BoneEditCopyPaste,
     P_BoneEdit,
 )

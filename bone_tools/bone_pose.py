@@ -29,21 +29,6 @@ class PG_BonePoseWorldProps(bpy.types.PropertyGroup):
         description="基于骨架坐标系"
     )
 
-    # 阻尼追踪约束的追踪轴
-    track_axis: bpy.props.EnumProperty(
-        name="追踪轴",
-        description="阻尼追踪约束的追踪轴，决定骨骼的哪个轴向指向活动骨骼",
-        items=[
-            ('TRACK_X', "X", "局部X轴指向目标"),
-            ('TRACK_Y', "Y", "局部Y轴指向目标"),
-            ('TRACK_Z', "Z", "局部Z轴指向目标"),
-            ('TRACK_NEGATIVE_X', "-X", "局部-X轴指向目标"),
-            ('TRACK_NEGATIVE_Y', "-Y", "局部-Y轴指向目标"),
-            ('TRACK_NEGATIVE_Z', "-Z", "局部-Z轴指向目标"),
-        ],
-        default='TRACK_Y',
-    )
-
     #复制骨骼时的起始编号（记住上次输入的值，作为弹窗默认值）
     duplicate_start_number: bpy.props.IntProperty(
         name="起始编号",
@@ -51,46 +36,6 @@ class PG_BonePoseWorldProps(bpy.types.PropertyGroup):
         min=0,
         description="「复制骨骼(带姿态)」弹窗中起始编号的默认值",
     )
-
-    rotate_mode: bpy.props.EnumProperty(
-        name="旋转模式",
-        description="选择旋转父级骨骼的轴向",
-        items=[
-            ('X_AXIS', "X", "绕世界坐标系X轴"),
-            ('Y_AXIS', "Y", "绕世界坐标系Y轴"),
-            ('Z_AXIS', "Z", "绕世界坐标系Z轴"),
-        ],
-        default='Y_AXIS',
-    )
-
-    # 新增：缩放操作的坐标系选择
-    resize_orient: bpy.props.EnumProperty(
-        name="缩放坐标系",
-        description="选择缩放操作的坐标系",
-        items=[
-            ('GLOBAL', "全局", "使用全局坐标系进行缩放"),
-            ('LOCAL', "局部", "使用局部坐标系进行缩放"),
-        ],
-        default='LOCAL',
-    )
-    
-    # 新增：用于控制缩放操作的轴向开关
-    resize_x: bpy.props.BoolProperty(
-        name="X轴", 
-        default=False,
-        description="启用X轴方向的缩放"
-    )
-    resize_y: bpy.props.BoolProperty(
-        name="Y轴", 
-        default=True,
-        description="启用Y轴方向的缩放"
-    )
-    resize_z: bpy.props.BoolProperty(
-        name="Z轴", 
-        default=False,
-        description="启用Z轴方向的缩放"
-    )
-
 
     #姿态全局（getter/setter 复用 common.bone_utils.make_transform_prop_funcs）
     position: bpy.props.FloatVectorProperty(
@@ -627,6 +572,20 @@ class O_BonePoseRotateToActive(bpy.types.Operator):
     bl_description = "使用阻尼追踪约束并直接应用约束，旋转选中骨骼(A)，使A指向活动骨骼(B)的位置"
     bl_options = {'REGISTER', 'UNDO'}
 
+    track_axis: bpy.props.EnumProperty(
+        name="追踪轴",
+        description="阻尼追踪约束的追踪轴，决定骨骼的哪个轴向指向活动骨骼",
+        items=[
+            ('TRACK_X', "X", "局部X轴指向目标"),
+            ('TRACK_Y', "Y", "局部Y轴指向目标"),
+            ('TRACK_Z', "Z", "局部Z轴指向目标"),
+            ('TRACK_NEGATIVE_X', "-X", "局部-X轴指向目标"),
+            ('TRACK_NEGATIVE_Y', "-Y", "局部-Y轴指向目标"),
+            ('TRACK_NEGATIVE_Z', "-Z", "局部-Z轴指向目标"),
+        ],
+        default='TRACK_Y',
+    )
+
     @classmethod
     def poll(cls, context):
         """检查是否满足操作条件：姿态模式，选中骨骼（A），活动骨骼（B）"""
@@ -641,8 +600,7 @@ class O_BonePoseRotateToActive(bpy.types.Operator):
 
     def execute(self, context):
         # 获取阻尼追踪约束的追踪轴
-        props = context.scene.bone_pose_world_props
-        track_axis = props.track_axis
+        track_axis = self.track_axis
 
         # 1. 识别 A, B 骨骼
         selected_non_active_bones = [
@@ -698,6 +656,17 @@ class O_BonePoseXYZRotateToActive(bpy.types.Operator):
     bl_description = "绕选定轴旋转选中骨骼(A)，使A的朝向指向活动骨骼(B)的位置"
     bl_options = {'REGISTER', 'UNDO'}
 
+    rotate_mode: bpy.props.EnumProperty(
+        name="旋转模式",
+        description="选择旋转父级骨骼的轴向",
+        items=[
+            ('X_AXIS', "X", "绕世界坐标系X轴"),
+            ('Y_AXIS', "Y", "绕世界坐标系Y轴"),
+            ('Z_AXIS', "Z", "绕世界坐标系Z轴"),
+        ],
+        default='Y_AXIS',
+    )
+
     @classmethod
     def poll(cls, context):
         """检查是否满足操作条件：姿态模式，选中骨骼（A），活动骨骼（B）"""
@@ -711,8 +680,6 @@ class O_BonePoseXYZRotateToActive(bpy.types.Operator):
         return True
 
     def execute(self, context):
-        props = context.scene.bone_pose_world_props
-
         # 1. 识别 A, B 骨骼
         selected_non_active_bones = [
             bone for bone in context.selected_pose_bones
@@ -734,7 +701,7 @@ class O_BonePoseXYZRotateToActive(bpy.types.Operator):
             self.report({'WARNING'}, "活动骨骼与选中骨骼头部位置过于接近，无法确定方向")
             return {'CANCELLED'}
 
-        rotate_mode = props.rotate_mode
+        rotate_mode = self.rotate_mode
 
          # 根据旋转模式计算投影向量（pivot 为 A 头部）
         if rotate_mode == 'Y_AXIS':
@@ -801,6 +768,31 @@ class O_BonePoseXYZResizeToActive(bpy.types.Operator):
     bl_description = "缩放选中骨骼(A)，使A的尾部位置与活动骨骼(B)的位置在选定轴向上匹配\n仅推荐在骨骼朝向正确，使用局部"
     bl_options = {'REGISTER', 'UNDO'}
 
+    resize_orient: bpy.props.EnumProperty(
+        name="缩放坐标系",
+        description="选择缩放操作的坐标系",
+        items=[
+            ('GLOBAL', "全局", "使用全局坐标系进行缩放"),
+            ('LOCAL', "局部", "使用局部坐标系进行缩放"),
+        ],
+        default='LOCAL',
+    )
+    resize_x: bpy.props.BoolProperty(
+        name="X轴",
+        default=False,
+        description="启用X轴方向的缩放",
+    )
+    resize_y: bpy.props.BoolProperty(
+        name="Y轴",
+        default=True,
+        description="启用Y轴方向的缩放",
+    )
+    resize_z: bpy.props.BoolProperty(
+        name="Z轴",
+        default=False,
+        description="启用Z轴方向的缩放",
+    )
+
     @classmethod
     def poll(cls, context):
         """检查是否满足操作条件：姿态模式，选中骨骼（A），活动骨骼（B）"""
@@ -813,8 +805,6 @@ class O_BonePoseXYZResizeToActive(bpy.types.Operator):
         return True
 
     def execute(self, context):
-        props = context.scene.bone_pose_world_props
-
         # 1. 识别 A, B 骨骼
         selected_non_active_bones = [
             bone for bone in context.selected_pose_bones
@@ -847,15 +837,15 @@ class O_BonePoseXYZResizeToActive(bpy.types.Operator):
         scale_factors = Vector((1.0, 1.0, 1.0))
 
         # 根据选择的轴向应用统一的缩放比例
-        if props.resize_x:
+        if self.resize_x:
             scale_factors.x = scale_factor
-        if props.resize_y:
+        if self.resize_y:
             scale_factors.y = scale_factor
-        if props.resize_z:
+        if self.resize_z:
             scale_factors.z = scale_factor
 
         # 检查是否有有效的缩放轴向
-        if not (props.resize_x or props.resize_y or props.resize_z):
+        if not (self.resize_x or self.resize_y or self.resize_z):
             self.report({'WARNING'}, "X, Y, Z 轴分量至少要选择一个才能缩放")
             return {'CANCELLED'}
 
@@ -864,7 +854,7 @@ class O_BonePoseXYZResizeToActive(bpy.types.Operator):
         bone_matrix_world = arm_matrix @ pose_bone_A.matrix
 
         # 7. 根据选择的坐标系构建世界空间缩放矩阵
-        resize_orient = props.resize_orient
+        resize_orient = self.resize_orient
 
         if resize_orient == 'GLOBAL':
             # 全局坐标系缩放：沿世界轴缩放
@@ -891,15 +881,131 @@ class O_BonePoseXYZResizeToActive(bpy.types.Operator):
 
         # 报告操作结果
         axis_info = []
-        if props.resize_x:
+        if self.resize_x:
             axis_info.append("X")
-        if props.resize_y:
+        if self.resize_y:
             axis_info.append("Y")
-        if props.resize_z:
+        if self.resize_z:
             axis_info.append("Z")
 
         self.report({'INFO'}, f"选中骨骼 '{pose_bone_A.name}' 在{resize_orient}坐标系下缩放 {scale_factor:.3f}倍 (轴向: {', '.join(axis_info)})")
         return {'FINISHED'}
+
+class O_BonePoseDampedTrackChild(bpy.types.Operator):
+    bl_idname = "xqfa.pose_damped_track_child"
+    bl_label = "阻尼追踪:选择-->子级"
+    bl_description = "为选中骨骼添加阻尼追踪约束，指向同时被选中的子级；若某骨骼存在多个选中子级则退出执行；开启「叶骨」时为没有子级的骨骼创建同方向同长度的叶骨并指向它"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    track_axis: bpy.props.EnumProperty(
+        name="追踪轴",
+        description="阻尼追踪约束的追踪轴，决定骨骼的哪个轴向指向子级",
+        items=[
+            ('TRACK_X', "X", "局部X轴指向子级"),
+            ('TRACK_Y', "Y", "局部Y轴指向子级"),
+            ('TRACK_Z', "Z", "局部Z轴指向子级"),
+            ('TRACK_NEGATIVE_X', "-X", "局部-X轴指向子级"),
+            ('TRACK_NEGATIVE_Y', "-Y", "局部-Y轴指向子级"),
+            ('TRACK_NEGATIVE_Z', "-Z", "局部-Z轴指向子级"),
+        ],
+        default='TRACK_Y',
+    )
+    influence: bpy.props.FloatProperty(
+        name="影响",
+        description="阻尼追踪约束的影响值",
+        default=0.5,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+    )
+    create_leaf_bone: bpy.props.BoolProperty(
+        name="叶骨",
+        description="为没有子级的选中骨骼，在其尾部创建方向相同、长度相同的叶骨，并添加阻尼追踪约束指向该叶骨",
+        default=False,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return (context.object and
+                context.object.type == 'ARMATURE' and
+                context.mode == 'POSE' and
+                context.selected_pose_bones)
+
+    def execute(self, context):
+        selected = set(context.selected_pose_bones)
+
+        # 先收集所有需要添加约束的父子骨骼，若有任一骨骼存在多个选中子级则退出执行
+        targets = []       # (父姿态骨骼, 目标骨架对象, 目标骨骼名称)
+        leaf_targets = []  # 需要创建叶骨的姿态骨骼
+        for pose_bone in context.selected_pose_bones:
+            selected_children = [child for child in pose_bone.children
+                                 if child in selected]
+            if len(selected_children) > 1:
+                self.report({'WARNING'}, f"骨骼 '{pose_bone.name}' 存在多个选中的子级，已退出执行")
+                return {'CANCELLED'}
+            if len(selected_children) == 1:
+                child = selected_children[0]
+                targets.append((pose_bone, child.id_data, child.name))
+            elif self.create_leaf_bone and not pose_bone.children:
+                leaf_targets.append(pose_bone)
+
+        if not targets and not leaf_targets:
+            self.report({'WARNING'}, "没有找到同时被选中的父子骨骼")
+            return {'CANCELLED'}
+
+        leaf_created = 0
+        if leaf_targets:
+            # 按骨架分组创建叶骨
+            grouped = {}
+            for pose_bone in leaf_targets:
+                grouped.setdefault(pose_bone.id_data, []).append(pose_bone)
+
+            original_active_object = context.view_layer.objects.active
+            original_active_bones = {
+                armature_obj: armature_obj.data.bones.active
+                for armature_obj in grouped
+            }
+
+            for armature_obj, pose_bones in grouped.items():
+                context.view_layer.objects.active = armature_obj
+                bpy.ops.object.mode_set(mode='EDIT')
+                edit_bones = armature_obj.data.edit_bones
+                for pose_bone in pose_bones:
+                    parent_eb = edit_bones.get(pose_bone.name)
+                    if parent_eb is None:
+                        continue
+                    direction = parent_eb.tail - parent_eb.head
+                    leaf_eb = edit_bones.new(f"{pose_bone.name}_leaf")
+                    leaf_eb.head = parent_eb.tail.copy()
+                    leaf_eb.tail = parent_eb.tail + direction
+                    leaf_eb.roll = parent_eb.roll
+                    leaf_eb.parent = parent_eb
+                    leaf_eb.use_connect = False
+                    leaf_eb.use_deform = False
+                    targets.append((pose_bone, armature_obj, leaf_eb.name))
+                    leaf_created += 1
+                bpy.ops.object.mode_set(mode='POSE')
+
+            # 恢复原始活动对象与活动骨骼
+            for armature_obj, active_bone in original_active_bones.items():
+                armature_obj.data.bones.active = active_bone
+            context.view_layer.objects.active = original_active_object
+            context.view_layer.update()
+
+        for pose_bone, target_obj, target_name in targets:
+            constraint = pose_bone.constraints.new('DAMPED_TRACK')
+            constraint.target = target_obj
+            constraint.subtarget = target_name
+            constraint.track_axis = self.track_axis
+            constraint.influence = self.influence
+
+        context.view_layer.update()
+        msg = f"已为 {len(targets)} 根骨骼添加指向子级的阻尼追踪约束（影响值 {self.influence:.2f}）"
+        if leaf_created:
+            msg += f"，并创建了 {leaf_created} 根叶骨"
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
 
 class O_BonePoseUnlockAll(bpy.types.Operator):
     """解除所有选中骨骼的变换锁定（位置、旋转、缩放）"""
@@ -1053,31 +1159,13 @@ class P_BonePose(bpy.types.Panel):
             # 旋转功能
             row = col.row(align=True)
             row.operator(O_BonePoseRotateToActive.bl_idname, text=O_BonePoseRotateToActive.bl_label, icon='CON_ROTLIKE')
-            row = col.row(align=True)
-            row.prop(props, "track_axis", expand=True)
-            row = col.row(align=True)
-            split = row.split(factor=0.5, align=True)
-            split.operator(O_BonePoseXYZRotateToActive.bl_idname, text=O_BonePoseXYZRotateToActive.bl_label, icon='CON_ROTLIKE')
-            row_axes = split.row(align=True)
-            row_axes.prop(props, "rotate_mode", expand=True)
+            row.operator(O_BonePoseXYZRotateToActive.bl_idname, text=O_BonePoseXYZRotateToActive.bl_label, icon='CON_ROTLIKE')
 
-            # 新增：缩放功能
-            row = col.row(align=True)
-            # 分割布局
-            split = row.split(factor=0.5, align=True)
-            # 主按钮
-            split.operator(O_BonePoseXYZResizeToActive.bl_idname, text=O_BonePoseXYZResizeToActive.bl_label, icon='CON_STRETCHTO')
-            split_coord = split.split(factor=0.5, align=True)
-            # 坐标系选择
-            row_coord = split_coord.row(align=True)
-            row_coord.prop(props, "resize_orient", expand=True)
-            
-            
-            # XYZ轴向选择
-            row_axes = split_coord.row(align=True)
-            row_axes.prop(props, "resize_x", text="X", toggle=True)
-            row_axes.prop(props, "resize_y", text="Y", toggle=True)
-            row_axes.prop(props, "resize_z", text="Z", toggle=True)
+            # 缩放功能
+            col.operator(O_BonePoseXYZResizeToActive.bl_idname, text=O_BonePoseXYZResizeToActive.bl_label, icon='CON_STRETCHTO')
+
+            # 阻尼追踪指向选中子级
+            col.operator(O_BonePoseDampedTrackChild.bl_idname, text=O_BonePoseDampedTrackChild.bl_label, icon='CON_TRACKTO')
 
 
 
@@ -1188,6 +1276,7 @@ classes = (
     O_BonePoseRotateToActive,
     O_BonePoseXYZRotateToActive,
     O_BonePoseXYZResizeToActive,
+    O_BonePoseDampedTrackChild,
     O_BonePoseUnlockAll,
     O_BonePoseRemoveAllConstraints,
     O_BonePoseCopyPaste,

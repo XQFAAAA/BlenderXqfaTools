@@ -29,14 +29,6 @@ class PG_BonePoseWorldProps(bpy.types.PropertyGroup):
         description="基于骨架坐标系"
     )
 
-    #复制骨骼时的起始编号（记住上次输入的值，作为弹窗默认值）
-    duplicate_start_number: bpy.props.IntProperty(
-        name="起始编号",
-        default=1,
-        min=0,
-        description="「复制骨骼(带姿态)」弹窗中起始编号的默认值",
-    )
-
     #姿态全局（getter/setter 复用 common.bone_utils.make_transform_prop_funcs）
     position: bpy.props.FloatVectorProperty(
         name="Position",
@@ -340,15 +332,8 @@ class O_BonePoseDuplicateWithPose(bpy.types.Operator):
     bl_idname = "xqfa.pose_duplicate_with_pose"
     bl_label = "复制骨骼(应用姿态)"
     bl_description = ("复制选中骨骼并复制其姿态，再把副本的这一姿态应用为静置姿态；"
-                      "副本按「起始编号 copy 原名称」依次重命名，如 553 copy 67")
+                      "副本保留 Blender 默认的数字编号命名，并添加对源骨骼的复制变换约束（局部空间）")
     bl_options = {'REGISTER', 'UNDO'}
-
-    start_number: bpy.props.IntProperty(
-        name="起始编号",
-        default=1,
-        min=0,
-        description="副本按骨架顺序从这个编号开始，依次命名为「编号 copy 原名称」",
-    )
 
     @classmethod
     def poll(cls, context):
@@ -357,13 +342,6 @@ class O_BonePoseDuplicateWithPose(bpy.types.Operator):
             cls.poll_message_set("需在姿态模式下使用")
             return False
         return bool(context.selected_pose_bones)
-
-    def invoke(self, context, event):
-        self.start_number = context.scene.bone_pose_world_props.duplicate_start_number
-        return context.window_manager.invoke_props_dialog(self, width=240)
-
-    def draw(self, context):
-        self.layout.prop(self, "start_number")
 
     def execute(self, context):
         armature_obj = context.object
@@ -394,30 +372,48 @@ class O_BonePoseDuplicateWithPose(bpy.types.Operator):
         bpy.ops.object.mode_set(mode='EDIT')
         edit_bones = armature_obj.data.edit_bones
         src_name_set = set(src_names)
+        before_names = {bone.name for bone in edit_bones}
         for bone in edit_bones:
             bone.select = bone.name in src_name_set
         bpy.ops.armature.duplicate()
 
-        dup_names = [bone.name for bone in edit_bones if bone.select]
+        # 副本保留 Blender 默认的 .001 数字编号，不做重命名
+        dup_names = [bone.name for bone in edit_bones
+                     if bone.name not in before_names]
         if len(dup_names) != len(src_names):
             bpy.ops.object.mode_set(mode='POSE')
             self.report({'WARNING'}, "复制失败")
             return {'CANCELLED'}
 
-        # 3. 编辑模式下按「起始编号 copy 原名称」重命名副本
-        renamed = []
-        for index, (src_name, dup_name) in enumerate(zip(src_names, dup_names)):
-            bone = edit_bones.get(dup_name)
-            if not bone:
-                renamed.append(dup_name)
+        # 按名称把副本对应回源骨骼（副本名 = 源名 + 数字后缀）
+        pairs = []
+        used_dups = set()
+        for src_name in src_names:
+            dup_name = None
+            for name in dup_names:
+                if name in used_dups:
+                    continue
+                if re.fullmatch(re.escape(src_name) + r"\.\d+", name):
+                    dup_name = name
+                    break
+            if dup_name is None:
+                base_name = _BONE_DUP_SUFFIX.sub("", src_name) or src_name
+                for name in dup_names:
+                    if name in used_dups:
+                        continue
+                    if _BONE_DUP_SUFFIX.sub("", name) == base_name:
+                        dup_name = name
+                        break
+            if dup_name is None:
                 continue
-            base_name = _BONE_DUP_SUFFIX.sub("", src_name) or src_name
-            bone.name = f"{self.start_number + index} copy {base_name}"
-            renamed.append(bone.name)
+            used_dups.add(dup_name)
+            pairs.append((src_name, dup_name))
 
-        # 4. 回到姿态模式，把源骨骼的姿态写到对应副本上
+        renamed = [dup_name for _, dup_name in pairs]
+
+        # 3. 回到姿态模式，把源骨骼的姿态写到对应副本上
         bpy.ops.object.mode_set(mode='POSE')
-        for src_name, dup_name in zip(src_names, renamed):
+        for src_name, dup_name in pairs:
             data = src_pose.get(src_name)
             pbone = armature_obj.pose.bones.get(dup_name)
             if not data or not pbone:
@@ -433,16 +429,25 @@ class O_BonePoseDuplicateWithPose(bpy.types.Operator):
                 pbone.rotation_euler = euler
             pbone.scale = scale
 
-        # 5. 只选中副本，把刚复制过来的姿态应用为静置姿态
+        # 4. 只选中副本，把刚复制过来的姿态应用为静置姿态
         dup_name_set = set(renamed)
         for pbone in armature_obj.pose.bones:
             pbone.select = pbone.name in dup_name_set
         bpy.ops.pose.armature_apply(selected=True)
 
+        # 5. 为副本添加对源骨骼的「复制变换」约束（局部空间）
+        for src_name, dup_name in pairs:
+            pbone = armature_obj.pose.bones.get(dup_name)
+            if not pbone:
+                continue
+            constraint = pbone.constraints.new('COPY_TRANSFORMS')
+            constraint.target = armature_obj
+            constraint.subtarget = src_name
+            constraint.target_space = 'LOCAL'
+            constraint.owner_space = 'LOCAL'
+
         # 6. 把副本放进一个骨骼集合，便于统一选择和管理
-        number_range = (f"{self.start_number}-{self.start_number + len(renamed) - 1}"
-                        if len(renamed) > 1 else f"{self.start_number}")
-        collection_name = f"复制 {number_range}"
+        collection_name = "复制骨骼"
         collection = armature_obj.data.collections.get(collection_name)
         if collection is None:
             collection = armature_obj.data.collections.new(collection_name)
@@ -461,16 +466,15 @@ class O_BonePoseDuplicateWithPose(bpy.types.Operator):
         mappings = getattr(context.scene, 'xqfa_vertex_group_mappings', None)
         if mappings is not None:
             item = mappings.add()
-            item.label = f"复制骨骼 {number_range}"
+            item.label = "复制骨骼"
             item.expanded = False
-            for src_name, dup_name in zip(src_names, renamed):
+            for src_name, dup_name in pairs:
                 pair = item.pairs.add()
                 pair.left_name = src_name
                 pair.right_name = dup_name
                 pair.similarity = ""
             mapping_ok = True
 
-        context.scene.bone_pose_world_props.duplicate_start_number = self.start_number
         msg = f"已复制 {len(renamed)} 个骨骼并应用姿态为静置（骨骼集合：{collection_name}）"
         if mapping_ok:
             msg += "，已生成映射记录"

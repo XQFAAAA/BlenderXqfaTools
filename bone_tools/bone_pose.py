@@ -939,8 +939,8 @@ class O_BonePoseDampedTrackChild(bpy.types.Operator):
         selected = set(context.selected_pose_bones)
 
         # 先收集所有需要添加约束的父子骨骼，若有任一骨骼存在多个选中子级则退出执行
-        targets = []       # (父姿态骨骼, 目标骨架对象, 目标骨骼名称)
-        leaf_targets = []  # 需要创建叶骨的姿态骨骼
+        targets = []       # (骨架对象, 父骨骼名称, 目标骨骼名称)
+        leaf_targets = []  # 需要创建叶骨的 (骨架对象, 骨骼名称)
         for pose_bone in context.selected_pose_bones:
             selected_children = [child for child in pose_bone.children
                                  if child in selected]
@@ -949,56 +949,63 @@ class O_BonePoseDampedTrackChild(bpy.types.Operator):
                 return {'CANCELLED'}
             if len(selected_children) == 1:
                 child = selected_children[0]
-                targets.append((pose_bone, child.id_data, child.name))
+                targets.append((pose_bone.id_data, pose_bone.name, child.name))
             elif self.create_leaf_bone and not pose_bone.children:
-                leaf_targets.append(pose_bone)
-
-        if not targets and not leaf_targets:
-            self.report({'WARNING'}, "没有找到同时被选中的父子骨骼")
-            return {'CANCELLED'}
+                leaf_targets.append((pose_bone.id_data, pose_bone.name))
 
         leaf_created = 0
         if leaf_targets:
             # 按骨架分组创建叶骨
             grouped = {}
-            for pose_bone in leaf_targets:
-                grouped.setdefault(pose_bone.id_data, []).append(pose_bone)
+            for armature_obj, bone_name in leaf_targets:
+                grouped.setdefault(armature_obj, []).append(bone_name)
 
             original_active_object = context.view_layer.objects.active
-            original_active_bones = {
-                armature_obj: armature_obj.data.bones.active
+            original_active_bone_names = {
+                armature_obj: (armature_obj.data.bones.active.name
+                               if armature_obj.data.bones.active else None)
                 for armature_obj in grouped
             }
 
-            for armature_obj, pose_bones in grouped.items():
+            for armature_obj, bone_names in grouped.items():
                 context.view_layer.objects.active = armature_obj
                 bpy.ops.object.mode_set(mode='EDIT')
                 edit_bones = armature_obj.data.edit_bones
-                for pose_bone in pose_bones:
-                    parent_eb = edit_bones.get(pose_bone.name)
+                for bone_name in bone_names:
+                    parent_eb = edit_bones.get(bone_name)
                     if parent_eb is None:
                         continue
                     direction = parent_eb.tail - parent_eb.head
-                    leaf_eb = edit_bones.new(f"{pose_bone.name}_leaf")
+                    leaf_eb = edit_bones.new(f"{bone_name}_leaf")
                     leaf_eb.head = parent_eb.tail.copy()
                     leaf_eb.tail = parent_eb.tail + direction
                     leaf_eb.roll = parent_eb.roll
                     leaf_eb.parent = parent_eb
                     leaf_eb.use_connect = False
                     leaf_eb.use_deform = False
-                    targets.append((pose_bone, armature_obj, leaf_eb.name))
+                    # 新建骨骼默认选中，取消选中避免改变原有选择集（重做调整选项时尤其重要）
+                    leaf_eb.select = False
+                    leaf_eb.select_head = False
+                    leaf_eb.select_tail = False
+                    targets.append((armature_obj, bone_name, leaf_eb.name))
                     leaf_created += 1
                 bpy.ops.object.mode_set(mode='POSE')
 
             # 恢复原始活动对象与活动骨骼
-            for armature_obj, active_bone in original_active_bones.items():
-                armature_obj.data.bones.active = active_bone
+            # 模式切换会重建骨骼数据，旧的骨骼引用可能已失效，必须按名称重新获取
+            for armature_obj, active_bone_name in original_active_bone_names.items():
+                if active_bone_name:
+                    armature_obj.data.bones.active = armature_obj.data.bones.get(active_bone_name)
             context.view_layer.objects.active = original_active_object
             context.view_layer.update()
 
-        for pose_bone, target_obj, target_name in targets:
+        for armature_obj, parent_name, target_name in targets:
+            # 模式切换后姿态骨骼引用可能失效，按名称重新获取
+            pose_bone = armature_obj.pose.bones.get(parent_name)
+            if pose_bone is None:
+                continue
             constraint = pose_bone.constraints.new('DAMPED_TRACK')
-            constraint.target = target_obj
+            constraint.target = armature_obj
             constraint.subtarget = target_name
             constraint.track_axis = self.track_axis
             constraint.influence = self.influence
